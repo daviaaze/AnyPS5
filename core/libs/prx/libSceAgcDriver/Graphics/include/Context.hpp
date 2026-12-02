@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -527,6 +528,10 @@ inline Context WithBorderColorTable(const Context& context, std::optional<std::u
     auto result = context;
     result.borderColorTable = base;
     return result;
+}
+inline Context WithBorderColorTable(Context&& context, std::optional<std::uint64_t> base) {
+    context.borderColorTable = base;
+    return std::move(context);
 }
 
 inline VkShaderModule CreateShaderModule(const Context& context, const std::uint32_t* code, std::size_t bytes, const char* operation) {

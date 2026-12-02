@@ -1060,6 +1060,15 @@ private:
     PFN_vkCmdCopyQueryPoolResults cmdCopyQueryPoolResults = nullptr;
     PFN_vkCmdPushConstants cmdPushConstants = nullptr;
     PFN_vkCmdDispatch cmdDispatch = nullptr;
+    std::atomic<PFN_vkCmdWriteTimestamp> cmdWriteTimestamp{nullptr};
+    PFN_vkCmdWriteTimestamp timestampFunction() {
+        auto function = cmdWriteTimestamp.load(std::memory_order_acquire);
+        if (function == nullptr) {
+            function = context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp");
+            cmdWriteTimestamp.store(function, std::memory_order_release);
+        }
+        return function;
+    }
     template<typename TFunction>
     TFunction function(TFunction resolved, FunctionName name) const {
         return resolved != nullptr ? resolved : context.Function<TFunction>(name);
