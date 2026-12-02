@@ -210,10 +210,15 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
 namespace {
 
 std::atomic<void (*)()> captureCheckHook{nullptr};
+std::atomic<std::uint64_t> capturedCompareBytes[3]{};
 
 struct RecapturingTag {};
 using Recapturing = HostThreadSlot<bool, RecapturingTag>;
 
+}
+
+std::array<std::uint64_t, 3> Driver::takeCapturedMemoryComparedBytes() {
+    return {capturedCompareBytes[0].exchange(0, std::memory_order_relaxed), capturedCompareBytes[1].exchange(0, std::memory_order_relaxed), capturedCompareBytes[2].exchange(0, std::memory_order_relaxed)};
 }
 
 void Driver::SetCaptureCheckHook(void (*hook)()) {
@@ -224,7 +229,7 @@ void Driver::runCaptureCheckHook() {
     if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
 }
 
-bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
+bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, std::span<const DrawProgram> programs) {
     if (Recapturing::Get()) return false;
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
@@ -236,6 +241,17 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
             continue;
         }
         const auto outcome = GuestMemory::CompareMapped(regions[i].guestAddress, regions[i].bytes);
+        static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+        if (profile && !programs.empty()) {
+            std::size_t kind = 2;
+            for (const auto& program : programs) {
+                for (std::size_t region = 0; region < program.memory.size(); ++region) {
+                    const auto& known = program.memory[region];
+                    if (known.guestAddress == regions[i].guestAddress && known.bytes.data() == regions[i].bytes.data() && known.bytes.size() == regions[i].bytes.size()) kind = region;
+                }
+            }
+            capturedCompareBytes[kind].fetch_add(regions[i].bytes.size(), std::memory_order_relaxed);
+        }
         if (outcome == GuestMemory::Compare::Differs) return true;
         if (mark && outcome == GuestMemory::Compare::Equal) compared[i].compared = true;
     }

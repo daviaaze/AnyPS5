@@ -15,6 +15,8 @@ inline constexpr const char* DrawDriverPhaseNames[DrawDriverPhaseCount] = {"prol
 struct DrawPhaseTotals {
     std::array<double, DrawDriverPhaseCount> ms{};
     std::uint64_t packets = 0, drawn = 0, captures = 0;
+    std::array<std::array<double, DrawDriverPhaseCount>, 2> kindMs{};
+    std::array<std::uint64_t, 2> kindPackets{}, kindDrawn{}, kindCaptures{};
     std::array<double, DrawDriverPhaseCount> finisherMs{};
     std::uint64_t handed = 0, handedDrawn = 0, handedCaptures = 0;
     double queueMs = 0;

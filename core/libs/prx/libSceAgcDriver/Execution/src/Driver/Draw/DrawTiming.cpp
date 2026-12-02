@@ -34,7 +34,7 @@ PendingDrawPhases& Driver::pendingDrawPhases() {
     return pending;
 }
 
-void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, bool drawn, std::uint64_t captures) {
+void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, bool drawn, std::uint64_t captures, bool indirect) {
     countedPackets.fetch_add(1, std::memory_order_relaxed);
     if (drawn) countedDrawn.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(drawPhasesMutex);
@@ -43,11 +43,25 @@ void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, b
     ++totals.packets;
     if (drawn) ++totals.drawn;
     totals.captures += captures;
+    const auto kind = indirect ? 1u : 0u;
+    for (std::size_t i = 0; i < DrawDriverPhaseCount; ++i) totals.kindMs[kind][i] += ms[i];
+    ++totals.kindPackets[kind];
+    if (drawn) ++totals.kindDrawn[kind];
+    totals.kindCaptures[kind] += captures;
     const auto now = std::chrono::steady_clock::now();
     if (now - totals.lastReport < std::chrono::seconds(10)) return;
     totals.lastReport = now;
     double total = 0;
     const auto report = phaseText(totals.ms, totals.packets, total);
+    std::string kinds;
+    for (std::size_t kind = 0; kind < totals.kindPackets.size(); ++kind) {
+        if (totals.kindPackets[kind] == 0) continue;
+        double kindTotal = 0;
+        const auto phases = phaseText(totals.kindMs[kind], totals.kindPackets[kind], kindTotal);
+        char text[1200];
+        std::snprintf(text, sizeof(text), "%s%s (%llu packets, %llu drawn, %llu captures):%s total %.1f", kinds.empty() ? "" : ";", kind == 0 ? " direct" : " indirect", static_cast<unsigned long long>(totals.kindPackets[kind]), static_cast<unsigned long long>(totals.kindDrawn[kind]), static_cast<unsigned long long>(totals.kindCaptures[kind]), phases.c_str(), kindTotal * 1000 / static_cast<double>(totals.kindPackets[kind]));
+        kinds += text;
+    }
     std::string finisher;
     if (totals.handed != 0) {
         double handedTotal = 0;
@@ -60,9 +74,16 @@ void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, b
         finisher += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch( "[draw] driver phases (10 s, %llu draw packets, %llu drawn, %llu captures), us per packet:%s, total %.1f (%.1f ms; Graphics::Draw %.1f ms, skipped %.1f ms)%s\n", static_cast<unsigned long long>(totals.packets), static_cast<unsigned long long>(totals.drawn), static_cast<unsigned long long>(totals.captures), report.c_str(), total * 1000 / static_cast<double>(totals.packets), total, totals.ms[DrawRowGraphics], totals.ms[DrawRowSkipped], finisher.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("[draw] driver phases by kind (10 s):%s\n", kinds.c_str());
+    const auto comparedBytes = Driver::takeCapturedMemoryComparedBytes();
+    AgcDriver::ProfilePrint_nid_no_patch("[draw] captured-memory compare bytes (10 s): program code %llu, header %llu, captured runs %llu\n", static_cast<unsigned long long>(comparedBytes[0]), static_cast<unsigned long long>(comparedBytes[1]), static_cast<unsigned long long>(comparedBytes[2]));
     totals.ms = {};
     totals.packets = totals.drawn = totals.captures = 0;
     totals.finisherMs = {};
+    totals.kindMs = {};
+    totals.kindPackets = {};
+    totals.kindDrawn = {};
+    totals.kindCaptures = {};
     totals.handed = totals.handedDrawn = totals.handedCaptures = 0;
     totals.queueMs = 0;
 }
