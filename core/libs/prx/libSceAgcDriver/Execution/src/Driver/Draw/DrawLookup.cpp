@@ -212,6 +212,11 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 counters.stageDataHits += dataStages;
                 counters.stageDataWords += dataWords;
                 if (registerKey) ++counters.registerKeyHits;
+                if (entry->speculative) {
+                    entry->speculative = false;
+                    speculativeAdmission.Hit();
+                    ++counters.speculativeHits;
+                }
                 ++drawCacheHits;
                 drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
                 bool rotate = false;

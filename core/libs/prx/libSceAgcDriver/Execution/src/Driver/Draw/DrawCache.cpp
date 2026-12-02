@@ -53,6 +53,11 @@ bool Driver::registerKeyEnabled() {
     return registerKey;
 }
 
+bool Driver::directDrawAdmission() {
+    static const bool enabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
+    return enabled;
+}
+
 bool Driver::verifyDrawRecipe() {
     static const bool verify = std::getenv("APS5_VERIFY_DRAW_RECIPE") != nullptr;
     return verify;
@@ -141,6 +146,23 @@ bool DrawKeySightings::SeenBefore(std::uint64_t key) {
     return false;
 }
 
+bool SpeculativeAdmission::Allow() {
+    ++considered;
+    if (considered - windowStart >= Window) {
+        backingOff = (hits - hitsAtWindow) * HitShare < admitted - admittedAtWindow;
+        hitsAtWindow = hits;
+        admittedAtWindow = admitted;
+        windowStart = considered;
+    }
+    if (backingOff && considered % ProbeEvery != 0) return false;
+    ++admitted;
+    return true;
+}
+
+void SpeculativeAdmission::Hit() {
+    ++hits;
+}
+
 std::atomic<std::uint64_t>& Driver::drawCacheUseful() {
     static std::atomic<std::uint64_t> useful{0};
     return useful;
@@ -182,11 +204,12 @@ bool Driver::drawEntriesThisDraw() {
     return backoff.use(drawCacheUseful().load(std::memory_order_relaxed));
 }
 
-bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
+DrawAdmission Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape, bool indirect, bool captured) {
     std::lock_guard cacheLock(drawCacheMutex);
-    if (drawCache.contains(key)) return true;
+    if (drawCache.contains(key)) return DrawAdmission::Cached;
     if (!drawKeySightings) drawKeySightings.emplace(DrawKeySightingKeys());
-    bool seen = drawKeySightings->SeenBefore(key);
+    const bool keySeen = drawKeySightings->SeenBefore(key);
+    bool aliasSeen = false, identitySeen = false;
     const auto& pending = drawRelocationPending;
     if (pending.key == key && pending.identity != 0) {
         if (pending.alias != 0) {
@@ -195,19 +218,31 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
                 auto& state = trial->second;
                 if (state.productive || state.hits != 0 || state.admissions < DrawRelocationTrial::ProbationAdmissions) {
                     if (!state.productive && state.hits == 0) ++state.admissions;
-                    seen = true;
+                    aliasSeen = true;
                 }
             }
         } else if (!drawRelocations.contains(pending.identity)) {
-            if (drawKeySightings->SeenBefore(pending.identity ^ 0xc2b2ae3d27d4eb4full)) seen = true;
+            identitySeen = drawKeySightings->SeenBefore(pending.identity ^ 0xc2b2ae3d27d4eb4full);
         }
     }
-    if (seen || shape == 0 || drawShapes.contains(shape)) return seen;
-    if (!drawShapeSightings) drawShapeSightings.emplace(DrawKeySightingKeys());
-    return drawShapeSightings->SeenBefore(shape);
+    if (keySeen) return DrawAdmission::Key;
+    if (aliasSeen) return DrawAdmission::Alias;
+    if (identitySeen) return DrawAdmission::Identity;
+    if (shape != 0) {
+        if (drawShapes.contains(shape)) {
+            if (!indirect && captured && directDrawAdmission() && speculativeAdmission.Allow()) return DrawAdmission::Speculative;
+            return DrawAdmission::RefusedKnownShape;
+        }
+        if (!drawShapeSightings) drawShapeSightings.emplace(DrawKeySightingKeys());
+        if (drawShapeSightings->SeenBefore(shape)) return DrawAdmission::Shape;
+    } else if (!indirect && captured && directDrawAdmission() && speculativeAdmission.Allow()) {
+        return DrawAdmission::Speculative;
+    }
+    if (!indirect && captured && directDrawAdmission() && speculativeAdmission.Allow()) return DrawAdmission::Speculative;
+    return shape == 0 ? DrawAdmission::RefusedNoShape : DrawAdmission::RefusedNewShape;
 }
 
-void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape) {
+void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape, bool speculative) {
     std::lock_guard cacheLock(drawCacheMutex);
     struct CacheUpdate {
         Driver& driver;
@@ -243,6 +278,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
     replacement->stages.resize(fresh.size());
     replacement->decode = std::move(decode);
     replacement->shape = shape;
+    replacement->speculative = speculative || (found != drawCache.end() && found->second->speculative);
     if (found != drawCache.end()) {
         if (found->second->stages.size() == fresh.size()) replacement->stages = found->second->stages;
         if (found->second->decode != nullptr) replacement->decode = found->second->decode;

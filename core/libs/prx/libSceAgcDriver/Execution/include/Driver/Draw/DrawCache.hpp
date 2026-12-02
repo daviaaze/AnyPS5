@@ -80,6 +80,7 @@ struct DrawEntry {
     std::list<std::uint64_t>::iterator order;
     std::uint64_t shape = 0;
     std::shared_ptr<DrawEntry> donor;
+    bool speculative = false;
 };
 
 using DrawDataCandidates = std::vector<std::vector<std::pair<std::shared_ptr<DispatchVariant>, std::vector<ShaderRecompiler::MemoryRegion>>>>;
@@ -91,6 +92,11 @@ struct StageDataHit {
 
 enum class DrawMiss : std::size_t { FrontDiffering, FragmentDiffering, OtherDiffering, QueuedStores, Layout, Gate, Stages, Count };
 enum class DrawLookupOutcome : std::size_t { Hit, AbsentNotAdmitted, EvictedAfterInsert, StageDiffering, Relocated, Count };
+enum class DrawAdmission : std::size_t { Cached, Key, Alias, Identity, Shape, Speculative, RefusedKnownShape, RefusedNewShape, RefusedNoShape, Count };
+
+constexpr bool DrawAdmitted(DrawAdmission route) {
+    return route <= DrawAdmission::Speculative;
+}
 
 struct DrawEntryCounters {
     std::uint64_t lookups = 0, absent = 0, hits = 0, stageValidations = 0, stageEqual = 0, variantsCompared = 0, inserts = 0, shapeUpdates = 0, variantsInserted = 0, variantsEvicted = 0, present = 0, unstable = 0, touches = 0, verifyHits = 0, verifyMismatches = 0;
@@ -98,6 +104,8 @@ struct DrawEntryCounters {
     std::array<std::uint64_t, static_cast<std::size_t>(EntryOutcome::Count)> validationMisses{};
     std::array<std::uint64_t, MaxDispatchVariants> variantHitsByRank{};
     std::array<std::array<std::uint64_t, static_cast<std::size_t>(DrawLookupOutcome::Count)>, 2> lookupOutcomes{};
+    std::array<std::array<std::uint64_t, static_cast<std::size_t>(DrawAdmission::Count)>, 2> admissions{};
+    std::uint64_t speculativeHits = 0;
     double validateUs = 0;
 
     std::uint64_t registerKeyLookups = 0, registerKeyHits = 0, decodeSkipped = 0, decodePartial = 0, facadeMismatches = 0, verifyDecodes = 0, verifyDecodeMismatches = 0, restartPatchSkipped = 0;
@@ -122,6 +130,17 @@ private:
     std::vector<std::uint8_t> filled;
     std::vector<std::uint8_t> next;
     std::size_t bucketMask = 0;
+};
+
+class SpeculativeAdmission {
+public:
+    static constexpr std::uint64_t Window = 512, ProbeEvery = 16, HitShare = 8;
+    bool Allow();
+    void Hit();
+
+private:
+    std::uint64_t considered = 0, windowStart = 0, admitted = 0, admittedAtWindow = 0, hits = 0, hitsAtWindow = 0;
+    bool backingOff = false;
 };
 
 enum class DrawVerdict { Drawn, Nothing, Rejected, Split };
