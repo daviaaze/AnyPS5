@@ -211,8 +211,9 @@ DrawAdmission Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape, bool 
     const bool keySeen = drawKeySightings->SeenBefore(key);
     bool aliasSeen = false, identitySeen = false;
     const auto& pending = drawRelocationPending;
+    const bool aliasCandidate = pending.key == key && pending.alias != 0;
     if (pending.key == key && pending.identity != 0) {
-        if (pending.alias != 0) {
+        if (aliasCandidate) {
             const auto trial = drawRelocationTrials.find(pending.identity);
             if (drawKeySightings->SeenBefore(pending.alias ^ 0x9e3779b97f4a7c15ull) && trial != drawRelocationTrials.end()) {
                 auto& state = trial->second;
@@ -225,6 +226,7 @@ DrawAdmission Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape, bool 
             identitySeen = drawKeySightings->SeenBefore(pending.identity ^ 0xc2b2ae3d27d4eb4full);
         }
     }
+    if (aliasCandidate && !aliasSeen) return DrawAdmission::RefusedKnownShape;
     if (keySeen) return DrawAdmission::Key;
     if (aliasSeen) return DrawAdmission::Alias;
     if (identitySeen) return DrawAdmission::Identity;

@@ -161,6 +161,7 @@ struct StageCapture {
     std::uint32_t pushOffset = 0;
     ShaderRecompiler::SrtUserDataUse userDataUse;
     std::uint64_t userDataMask = ~std::uint64_t{0};
+    bool verifiedAgainstCandidate = false;
 };
 
 struct RelocatableUserWord {

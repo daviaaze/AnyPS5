@@ -318,6 +318,7 @@ void SrtMovingPerDraw(const GuestBlock& block) {
         std::copy(heap.begin(), heap.end(), srt);
     }
     auto& driver = Driver::Get();
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
     const auto budget = Driver::DrawCacheBytes();
     const auto before = driver.DrawCacheCounters();
     std::uint64_t most = 0;
@@ -337,15 +338,15 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     const auto byteEvictions = filled.byteEvictions - before.byteEvictions;
     const auto counts = " (" + std::to_string(inserts) + " inserts, " + std::to_string(evictions) + " evictions, " + std::to_string(byteEvictions) + " over the byte budget, at most " + std::to_string(entries) + " entries holding " + std::to_string(most >> 10u) + " KiB)";
     Require(BrightestColor(block) == 3u, "image table draw cache bounds: the draws through the table wrote " + std::to_string(BrightestColor(block)) + ", expected 3");
-    Require(entries >= 2 && inserts >= DrawKeys / 2, "image table draw cache bounds: the draws were not kept in the draw cache" + counts);
-    Require(inserts * (most / entries) > 2 * budget, "image table draw cache bounds: the draws did not insert more than twice the budget" + counts);
-    Require(byteEvictions >= 1 && byteEvictions == evictions, "image table draw cache bounds: the draw cache was not bounded by its byte budget" + counts);
+    Require(entries >= 2 && (admissionEnabled ? inserts != 0 : inserts >= DrawKeys / 2), "image table draw cache bounds: the draws were not kept in the draw cache" + counts);
+    Require(admissionEnabled ? byteEvictions == 0 && evictions == 0 : inserts * (most / entries) > 2 * budget && byteEvictions >= 1 && byteEvictions == evictions, "image table draw cache bounds: " + std::string(admissionEnabled ? "speculative entries unexpectedly exceeded their byte budget" : "the draw cache was not bounded by its byte budget") + counts);
+    if (!admissionEnabled) Require(inserts * (most / entries) > 2 * budget, "image table draw cache bounds: the draws did not insert more than twice the budget" + counts);
 
     fill(9u);
     std::memset(block.Bytes(OutputOffset), 0, ColorBytes);
     Draw(block, 0);
     const auto rebuilt = driver.DrawCacheCounters();
-    Require(rebuilt.absent - filled.absent == 1 && rebuilt.inserts - filled.inserts == 1, "image table draw cache bounds: the first key, evicted, was not looked up without an entry and inserted again (" + std::to_string(rebuilt.absent - filled.absent) + " absent, " + std::to_string(rebuilt.inserts - filled.inserts) + " inserts)");
+    Require(admissionEnabled ? rebuilt.absent - filled.absent == 0 && rebuilt.inserts - filled.inserts == 1 : rebuilt.absent - filled.absent == 1 && rebuilt.inserts - filled.inserts == 1, "image table draw cache bounds: the first key did not reuse or rebuild its entry (" + std::to_string(rebuilt.absent - filled.absent) + " absent, " + std::to_string(rebuilt.inserts - filled.inserts) + " inserts)");
     Require(BrightestColor(block) == 9u, "image table draw cache bounds: the evicted key drawn again wrote " + std::to_string(BrightestColor(block)) + ", expected 9");
     std::memset(block.Bytes(OutputOffset), 0, ColorBytes);
     Draw(block, 0);

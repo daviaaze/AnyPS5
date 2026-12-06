@@ -156,29 +156,35 @@ unsigned BrightestColorByte() {
 void ThirdDrawHitsTheCache(bool libraries) {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+    const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto counters = Submit(32.0f, {1.0f, 1.0f, 1.0f});
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
     const auto layout = counters.misses[static_cast<std::size_t>(DrawMiss::Layout)];
-    Require(counters.lookups == 3 && counters.absent == 2, mode + ": the three draws made " + std::to_string(counters.lookups) + " draw-cache lookups (" + std::to_string(counters.absent) + " without an entry), expected 3 lookups with 2 absent");
-    Require(counters.inserts == 1, mode + ": the three draws inserted " + std::to_string(counters.inserts) + " draw entries, expected 1: a key is cached the second time it is seen");
-    Require(layout == 0, mode + ": the repeated draw missed the draw cache on its push offset (" + std::to_string(layout) + " layout misses)");
-    Require(counters.hits == 1, mode + ": the repeated draw did not reuse the cached draw (" + std::to_string(counters.hits) + " hits)");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
+    const auto speculative = static_cast<std::size_t>(AgcDriver::DriverDetail::DrawAdmission::Speculative);
+    Require(counters.lookups - before.lookups == 3 && counters.absent - before.absent == (admissionEnabled ? 1u : 2u), mode + ": three draws made " + std::to_string(counters.lookups - before.lookups) + " lookups with " + std::to_string(counters.absent - before.absent) + " absent, expected 3 with speculative admission " + (admissionEnabled ? "on" : "off"));
+    Require(counters.inserts - before.inserts == 1, mode + ": the three draws inserted " + std::to_string(counters.inserts - before.inserts) + " draw entries, expected one");
+    Require(layout == before.misses[static_cast<std::size_t>(DrawMiss::Layout)], mode + ": the repeated draw missed the draw cache on its push offset");
+    Require(counters.hits - before.hits == (admissionEnabled ? 2u : 1u), mode + ": repeated draws produced " + std::to_string(counters.hits - before.hits) + " validated cache hits");
+    Require(counters.admissions[0][speculative] - before.admissions[0][speculative] == (admissionEnabled ? 1u : 0u), mode + ": the first captured direct draw was not speculatively admitted");
+    Require(counters.speculativeHits - before.speculativeHits == (admissionEnabled ? 1u : 0u), mode + ": the second draw did not validate the speculative entry");
 }
 
 void UserDataDrawsReuseTheirShape(bool libraries) {
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
     const bool verify = std::getenv("APS5_VERIFY_DRAW_DATA_HITS") != nullptr;
     const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
     const auto known = Submit(32.0f, {2.0f, 3.0f, 4.0f});
     Require(known.lookups - before.lookups == 3 && known.absent - before.absent == 3, mode + ": three draws with new user words did not miss the draw key three times");
     Require(known.dataHits - before.dataHits == 3, mode + ": " + std::to_string(known.dataHits - before.dataHits) + " of three draws that differ from a cached draw only in user words reused its decode, expected 3");
-    Require(known.inserts == before.inserts, mode + ": a new key of a shape that has an entry was cached at its first sight");
+    Require(known.inserts - before.inserts == (admissionEnabled ? 3u : 0u), mode + ": speculative admission " + std::string(admissionEnabled ? "did not cache each captured new key" : "cached a first-seen data-hit key"));
     const auto stages = known.dataStagesReused + known.dataStagesCompiled - before.dataStagesReused - before.dataStagesCompiled;
     Require(stages == 6, mode + ": the three data-only hits accounted " + std::to_string(stages) + " stages, expected 6");
     Require(verify ? known.dataVerified - before.dataVerified == 3 : known.dataStagesReused - before.dataStagesReused == 3, mode + ": the data-only hits reused " + std::to_string(known.dataStagesReused - before.dataStagesReused) + " stages and verified " + std::to_string(known.dataVerified - before.dataVerified) + ", expected the 3 vertex stages, whose user words did not change");
     const auto fresh = Submit(16.0f, {5.0f, 6.0f, 7.0f});
-    Require(fresh.inserts - known.inserts == 1, mode + ": three keys of a new shape inserted " + std::to_string(fresh.inserts - known.inserts) + " draw entries, expected 1: the shape's second key");
-    Require(fresh.dataHits - known.dataHits == 1, mode + ": the third key of a new shape made " + std::to_string(fresh.dataHits - known.dataHits) + " data-only hits, expected 1");
+    Require(fresh.inserts - known.inserts == (admissionEnabled ? 3u : 1u), mode + ": three keys of a new shape inserted " + std::to_string(fresh.inserts - known.inserts) + " draw entries, expected the " + (admissionEnabled ? "speculatively admitted keys" : "shape's second key"));
+    Require(fresh.dataHits - known.dataHits == (admissionEnabled ? 2u : 1u), mode + ": the final key of a new shape made " + std::to_string(fresh.dataHits - known.dataHits) + " data-only hits");
 }
 
 void StageDataHitsRefreshTheirWords(bool libraries) {
@@ -191,7 +197,8 @@ void StageDataHitsRefreshTheirWords(bool libraries) {
     PixelConstant[0] = 0.25f;
     const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto cached = SubmitConstantDraws(3);
-    Require(cached.inserts - before.inserts == 1 && cached.hits - before.hits == 1, mode + ": three draws of a pixel shader reading a constant through its user words did not insert once and hit once");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
+    Require(cached.inserts - before.inserts == 1 && cached.hits - before.hits == (admissionEnabled ? 2u : 1u), mode + ": three draws of a pixel shader reading a constant through its user words made " + std::to_string(cached.inserts - before.inserts) + " inserts and " + std::to_string(cached.hits - before.hits) + " hits");
     Require(!enabled || cached.stageDataInserts - before.stageDataInserts == 1, mode + ": the inserted draw recorded " + std::to_string(cached.stageDataInserts - before.stageDataInserts) + " stages with data positions, expected the fragment stage");
     Require(BrightestColorByte() == 64, mode + ": the draws of constant 0.25 wrote " + std::to_string(BrightestColorByte()) + ", expected 64");
     PixelConstant[0] = 1.0f;
@@ -252,7 +259,7 @@ void RetainedPixelCacheTransitions() {
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "retained pixel cache transitions failed to submit");
     AgcDriverWaitIdle_nid_postfix();
     const auto after = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
-    Require(after.lookups - before.lookups == 21 && after.absent - before.absent == 8 && after.inserts - before.inserts == 4 && after.hits - before.hits == 13, "color, execution or alpha-to-coverage transitions reused the wrong cached draw");
+    Require(after.lookups - before.lookups == 21 && after.absent - before.absent == (std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr ? 4u : 8u) && after.inserts - before.inserts == 4 && after.hits - before.hits == (std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr ? 17u : 13u), "color, execution or alpha-to-coverage transitions made " + std::to_string(after.lookups - before.lookups) + " lookups, " + std::to_string(after.absent - before.absent) + " absent, " + std::to_string(after.inserts - before.inserts) + " inserts and " + std::to_string(after.hits - before.hits) + " hits");
     if (std::getenv("APS5_VERIFY_DRAW_RECIPE") != nullptr) Require(after.verifyDecodes > before.verifyDecodes, "pixel cache transitions did not verify any cached decode");
     Require(after.verifyDecodeMismatches == before.verifyDecodeMismatches && after.facadeMismatches == before.facadeMismatches, "cached pixel transitions disagreed with fresh decoding");
 }
@@ -563,6 +570,16 @@ void GraphicsRequestDumps(std::string_view mode) {
     }
 }
 
+void SpeculativeAdmissionBackoff() {
+    AgcDriver::DriverDetail::SpeculativeAdmission admission;
+    for (std::uint64_t i = 0; i < AgcDriver::DriverDetail::SpeculativeAdmission::Window; ++i) Require(admission.Allow(), "speculative admission refused a draw before backing off");
+    std::uint64_t probed = 0;
+    for (std::uint64_t i = 0; i < AgcDriver::DriverDetail::SpeculativeAdmission::Window; ++i) probed += admission.Allow();
+    Require(probed == AgcDriver::DriverDetail::SpeculativeAdmission::Window / AgcDriver::DriverDetail::SpeculativeAdmission::ProbeEvery, "speculative admission did not limit its backoff probes");
+    for (std::uint64_t i = 0; i < 4; ++i) admission.Hit();
+    for (std::uint64_t i = 0; i < AgcDriver::DriverDetail::SpeculativeAdmission::Window; ++i) static_cast<void>(admission.Allow());
+    for (std::uint64_t i = 0; i < AgcDriver::DriverDetail::SpeculativeAdmission::Window; ++i) Require(admission.Allow(), "speculative admission did not recover after its hit share reached the threshold");
+}
 void SightingsKeepCollidingKeys() {
     DrawKeySightings sightings(DrawKeySightings::Ways);
     Require(!sightings.SeenBefore(0) && sightings.SeenBefore(0), "draw key 0 was not admitted at its second sight");
@@ -589,7 +606,8 @@ void FullVertexPushDataLeavesRoomForTheFragment(bool libraries) {
     ColorMemory.fill(std::byte{0});
     const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto cached = submit(3, 0.25f);
-    Require(cached.inserts - before.inserts == 1 && cached.hits - before.hits == 1, mode + ": three draws with 32 vertex user words and one fragment word did not insert once and hit once");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
+    Require(cached.inserts - before.inserts == 1 && cached.hits - before.hits == (admissionEnabled ? 2u : 1u), mode + ": three draws with 32 vertex user words and one fragment word made " + std::to_string(cached.inserts - before.inserts) + " inserts and " + std::to_string(cached.hits - before.hits) + " hits");
     Require(cached.misses[static_cast<std::size_t>(DrawMiss::Layout)] == before.misses[static_cast<std::size_t>(DrawMiss::Layout)], mode + ": a repeated draw at the push block boundary missed its layout");
     Require(BrightestColorByte() == 64, mode + ": the fragment word after 32 vertex user words did not draw 0.25");
     const auto changed = submit(1, 0.75f);
@@ -607,6 +625,7 @@ int main(int argc, char** argv) {
     setenv("APS5_NO_GPU_UNFOLDED_INDIRECT", "1", 1);
 #endif
     try {
+        SpeculativeAdmissionBackoff();
         SightingsKeepCollidingKeys();
         bool libraries = false;
         bool bufferBackedPixelLds = false;

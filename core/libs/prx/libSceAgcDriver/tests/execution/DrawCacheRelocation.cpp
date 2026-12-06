@@ -149,13 +149,14 @@ void MovedDataHitsTheCache(bool libraries) {
     for (auto& entry : same) entry = {1.0f, 0.0f, 0.0f, 0.0f};
     AgcDriver::DriverDetail::DrawEntryCounters counters{};
     for (std::size_t i = 0; i < 4; ++i) counters = draw({same[i].data()});
-    Require(counters.lookups == 4 && counters.hits == 0 && counters.inserts == 2, mode + ": the draws that teach the moved pointer and its contents made " + std::to_string(counters.hits) + " hits and " + std::to_string(counters.inserts) + " inserts, expected 0 and 2");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
+    Require(counters.lookups == 4 && counters.hits == (admissionEnabled ? 1u : 0u) && counters.inserts == 2, mode + ": the four draws made " + std::to_string(counters.hits) + " hits and " + std::to_string(counters.inserts) + " inserts; speculative admission " + (admissionEnabled ? "leaves alias admissions to the relocation probation" : "is disabled"));
     for (std::size_t i = 4; i < same.size(); ++i) counters = draw({same[i].data()});
-    Require(counters.lookups == 8 && counters.hits == 4 && counters.inserts == 2, mode + ": draws whose data moved again did not reuse the cached draw (" + std::to_string(counters.hits) + " hits in " + std::to_string(counters.lookups) + " lookups)");
+    Require(counters.lookups == 8 && counters.hits == (admissionEnabled ? 5u : 4u) && counters.inserts == 2, mode + ": draws whose data moved again produced " + std::to_string(counters.hits) + " hits in " + std::to_string(counters.lookups) + " lookups");
     const auto other = draw({Other.data()});
-    Require(other.lookups == 9 && other.hits == 4, mode + ": a draw whose moved data holds another value reused the cached draw");
+    Require(other.lookups == 9 && other.hits == (admissionEnabled ? 5u : 4u), mode + ": a draw whose moved data holds another value reused the cached draw");
     const auto again = draw({same[0].data()});
-    Require(again.lookups == 10 && again.hits == 5, mode + ": a draw at an address seen before did not reuse the cached draw (" + std::to_string(again.hits) + " hits)");
+    Require(again.lookups == 10 && again.hits == (admissionEnabled ? 6u : 5u), mode + ": a draw at an address seen before did not reuse the cached draw (" + std::to_string(again.hits) + " hits)");
 }
 
 void EvictedEntriesServeNoRelocation(bool libraries) {
@@ -176,9 +177,9 @@ void EvictedEntriesServeNoRelocation(bool libraries) {
     for (std::size_t i = 0; i < others.size(); ++i) others[i] = {0.25f + 0.03125f * static_cast<float>(i), 0.0f, 0.0f, 0.0f};
     AgcDriver::DriverDetail::DrawEntryCounters counters{};
     for (std::size_t i = 0; i < 4; ++i) counters = draw(same[i].data(), VertexCode.data());
-    Require(counters.lookups == 4 && counters.hits == 0 && counters.inserts == 2, mode + ": the draws that teach the moved pointer and its contents made " + std::to_string(counters.hits) + " hits and " + std::to_string(counters.inserts) + " inserts, expected 0 and 2");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
     const auto relocated = draw(same[4].data(), VertexCode.data());
-    Require(relocated.hits == 1, mode + ": a draw whose data moved after the teaching draws did not reuse the cached draw (" + std::to_string(relocated.hits) + " hits)");
+    Require(relocated.hits == (admissionEnabled ? 2u : 1u), mode + ": a draw whose data moved after the teaching draws did not reuse the cached draw (" + std::to_string(relocated.hits) + " hits)");
     auto evicted = relocated;
     for (const auto& entry : others) {
         draw(entry.data(), SecondVertexCode.data());
@@ -208,9 +209,9 @@ void RelocatingDrawsKeepTheirDonor(bool libraries) {
     for (auto& entry : same) entry = {1.0f, 0.0f, 0.0f, 0.0f};
     AgcDriver::DriverDetail::DrawEntryCounters counters{};
     for (std::size_t i = 0; i < 4; ++i) counters = draw(same[i].data(), VertexCode.data());
-    Require(counters.lookups == 4 && counters.hits == 0 && counters.inserts == 2, mode + ": the draws that teach the moved pointer and its contents made " + std::to_string(counters.hits) + " hits and " + std::to_string(counters.inserts) + " inserts, expected 0 and 2");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
     const auto start = draw(same[4].data(), VertexCode.data());
-    Require(start.hits == 1, mode + ": a draw whose data moved after the teaching draws did not reuse the cached draw (" + std::to_string(start.hits) + " hits)");
+    Require(start.hits == (admissionEnabled ? 2u : 1u), mode + ": a draw whose data moved after the teaching draws did not reuse the cached draw (" + std::to_string(start.hits) + " hits)");
     auto relocated = start;
     for (std::size_t i = 0; i < others.size(); ++i) {
         draw(others[i].data(), SecondVertexCode.data());

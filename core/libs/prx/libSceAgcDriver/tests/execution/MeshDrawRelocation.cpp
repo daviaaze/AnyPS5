@@ -119,7 +119,8 @@ void MovedDescriptorTableHitsTheCache() {
     const auto front = static_cast<std::size_t>(DrawMiss::FrontDiffering);
     AgcDriver::DriverDetail::DrawEntryCounters counters{};
     for (std::size_t i = 0; i < 4; ++i) counters = Draw(Descriptors[i]);
-    Require(counters.lookups == 4 && counters.hits == 0, "the draws that teach the moved table made " + std::to_string(counters.hits) + " hits in " + std::to_string(counters.lookups) + " lookups, expected 0 in 4");
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
+    Require(counters.lookups == 4 && counters.hits == (admissionEnabled ? 1u : 0u), "the draws that teach the moved table made " + std::to_string(counters.hits) + " hits in " + std::to_string(counters.lookups) + " lookups");
     const auto learned = counters;
     for (std::size_t i = 4; i < Descriptors.size(); ++i) counters = Draw(Descriptors[i]);
     Require(counters.misses[front] == learned.misses[front], "a relocated mesh stage was refused as a differing front stage (" + std::to_string(counters.misses[front] - learned.misses[front]) + " times)");

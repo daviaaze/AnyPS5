@@ -16,4 +16,10 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     agc_add_draw_pipeline_test(agc_driver_draw_cache_relocation)
+    add_test(NAME agc_driver_mesh_draw_relocation_no_direct_admit COMMAND agc_driver_mesh_draw_relocation_tests)
+    set_tests_properties(agc_driver_mesh_draw_relocation_no_direct_admit PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_DIRECT_DRAW_ADMIT=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_draw_cache_relocation_no_direct_admit COMMAND agc_driver_draw_cache_relocation_tests)
+    set_tests_properties(agc_driver_draw_cache_relocation_no_direct_admit PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_DIRECT_DRAW_ADMIT=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()

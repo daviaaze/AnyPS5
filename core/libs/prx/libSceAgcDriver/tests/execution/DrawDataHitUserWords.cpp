@@ -183,6 +183,7 @@ void UnreadUserWordsKeepTheStage(bool verify) {
     if (!verify) Require(counters.dataStagesReused - moved.dataStagesReused == 1, "a draw that changed only the pixel stage's descriptor pointer did not reuse the vertex stage: " + Counts(counters));
 
     const bool refresh = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
+    const bool admissionEnabled = std::getenv("APS5_NO_DIRECT_DRAW_ADMIT") == nullptr;
     for (const std::uint32_t unread : {0x33u, 0x44u}) {
         commands.clear();
         PixelUserData(commands, second, unread);
