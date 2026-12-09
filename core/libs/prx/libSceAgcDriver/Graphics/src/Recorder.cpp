@@ -1886,6 +1886,25 @@ bool Recorder::wideLabelInLocked(std::uint64_t address, std::size_t bytes) const
     return false;
 }
 
+bool Recorder::DwordLabelIn(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard tableLock(labelTableMutex);
+    if (labelTableOwner == nullptr || bytes == 0 || address % 4 != 0) return false;
+    const auto& recorded = labelTableOwner->labels;
+    const auto& queued = labelTableOwner->queuedLabels;
+    const auto end = address + bytes;
+    auto record = recorded.lower_bound(address);
+    auto queue = queued.lower_bound(address);
+    for (;;) {
+        const bool hasRecord = record != recorded.end() && record->first < end;
+        const bool hasQueued = queue != queued.end() && queue->first < end;
+        if (!hasRecord && !hasQueued) return false;
+        const auto dword = hasRecord && (!hasQueued || record->first <= queue->first) ? record->first : queue->first;
+        if (dword % 4 == 0 && labelTableOwner->lookupLabel(dword, 4, 0, nullptr).has_value()) return true;
+        if (hasRecord && record->first == dword) ++record;
+        if (hasQueued && queue->first == dword) ++queue;
+    }
+}
+
 bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
     std::lock_guard tableLock(labelTableMutex);
     return labelTableOwner != nullptr && labelTableOwner->storedBytesLocked(address, bytes);
@@ -1941,12 +1960,6 @@ Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t
         own.mask |= 0xffffffffull << (offset * 8u);
     }
     return own;
-}
-
-std::optional<std::uint64_t> Recorder::LookupLabelValue(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp) {
-    const auto hit = LookupLabel(address, bytes, afterStamp);
-    if (!hit.has_value()) return std::nullopt;
-    return hit->value;
 }
 
 bool Recorder::LateTrust() {

@@ -186,11 +186,9 @@ ShaderMemory::PendingWrite Driver::classifyPendingWrite(std::uint64_t address, s
         reason = &ValidateCounters::syncedLabel;
         return Policy::Sync;
     }
-    for (std::uint64_t dword = first; dword < limit; dword += 4) {
-        if (Graphics::Recorder::LookupLabelValue(dword, 4, 0).has_value()) {
-            reason = &ValidateCounters::syncedLabel;
-            return Policy::Sync;
-        }
+    if (Graphics::Recorder::DwordLabelIn(first, static_cast<std::size_t>(limit - first))) {
+        reason = &ValidateCounters::syncedLabel;
+        return Policy::Sync;
     }
     if (writer->value && writer->begin <= address && limit <= writer->end && (known.empty() || known.size() == bytes) && knownValueCurrent(*writer)) {
         if (!known.empty()) {

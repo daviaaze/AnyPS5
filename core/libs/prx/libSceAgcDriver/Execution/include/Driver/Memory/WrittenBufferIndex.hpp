@@ -4,9 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
@@ -33,20 +33,21 @@ public:
     const std::deque<WrittenBuffer>& Entries() const;
 
 private:
-    static constexpr unsigned GranuleBits = 16;
-    static constexpr std::uint64_t WideGranules = 16;
+    struct Piece {
+        std::uint64_t end;
+        std::uint64_t sequence;
+    };
 
-    static std::uint64_t firstGranule(const WrittenBuffer& buffer);
-    static std::uint64_t lastGranule(const WrittenBuffer& buffer);
-    static bool wide(const WrittenBuffer& buffer);
     std::optional<WrittenBuffer> scan(std::uint64_t begin, std::uint64_t end) const;
+    void cover(std::uint64_t begin, std::uint64_t end, std::uint64_t sequence);
     void evictOldest();
 
     std::size_t capacity;
     std::uint64_t evicted = 0;
     std::deque<WrittenBuffer> entries;
-    std::deque<std::uint64_t> wideEntries;
-    std::unordered_map<std::uint64_t, std::deque<std::uint64_t>> granules;
+    std::deque<std::uint32_t> live;
+    std::map<std::uint64_t, Piece> pieces;
+    std::map<std::uint64_t, std::deque<std::uint64_t>> degenerate;
 };
 
 }

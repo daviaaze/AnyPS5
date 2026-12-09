@@ -1,46 +1,65 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/WrittenBufferIndex.hpp"
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace AgcDriver::DriverDetail {
 
 WrittenBufferIndex::WrittenBufferIndex(std::size_t capacity) : capacity(std::max<std::size_t>(capacity, 1)) {}
 
-std::uint64_t WrittenBufferIndex::firstGranule(const WrittenBuffer& buffer) {
-    return buffer.begin >> GranuleBits;
-}
-
-std::uint64_t WrittenBufferIndex::lastGranule(const WrittenBuffer& buffer) {
-    return buffer.end > buffer.begin ? (buffer.end - 1) >> GranuleBits : buffer.begin >> GranuleBits;
-}
-
-bool WrittenBufferIndex::wide(const WrittenBuffer& buffer) {
-    return lastGranule(buffer) - firstGranule(buffer) >= WideGranules;
-}
-
 void WrittenBufferIndex::Push(WrittenBuffer buffer) {
     const auto sequence = evicted + entries.size();
-    if (wide(buffer)) {
-        wideEntries.push_back(sequence);
-    } else {
-        for (auto granule = firstGranule(buffer); granule <= lastGranule(buffer); ++granule) granules[granule].push_back(sequence);
-    }
+    const auto begin = buffer.begin;
+    const auto end = buffer.end;
     entries.push_back(std::move(buffer));
+    live.push_back(0);
+    if (begin < end) cover(begin, end, sequence);
+    else degenerate[begin].push_back(sequence);
     while (entries.size() > capacity) evictOldest();
+}
+
+void WrittenBufferIndex::cover(std::uint64_t begin, std::uint64_t end, std::uint64_t sequence) {
+    auto it = pieces.lower_bound(begin);
+    if (it != pieces.begin()) {
+        const auto before = std::prev(it);
+        const auto old = before->second;
+        if (old.end > begin) {
+            before->second.end = begin;
+            if (old.end > end) {
+                it = pieces.emplace_hint(it, end, old);
+                ++live[static_cast<std::size_t>(old.sequence - evicted)];
+            }
+        }
+    }
+    while (it != pieces.end() && it->first < end) {
+        const auto old = it->second;
+        it = pieces.erase(it);
+        if (old.end > end) it = pieces.emplace_hint(it, end, old);
+        else --live[static_cast<std::size_t>(old.sequence - evicted)];
+    }
+    pieces.emplace_hint(it, begin, Piece{end, sequence});
+    ++live[static_cast<std::size_t>(sequence - evicted)];
 }
 
 void WrittenBufferIndex::evictOldest() {
     const auto& oldest = entries.front();
-    if (wide(oldest)) {
-        wideEntries.pop_front();
-    } else {
-        for (auto granule = firstGranule(oldest); granule <= lastGranule(oldest); ++granule) {
-            const auto found = granules.find(granule);
-            found->second.pop_front();
-            if (found->second.empty()) granules.erase(found);
+    if (oldest.begin < oldest.end) {
+        auto remaining = live.front();
+        for (auto it = pieces.lower_bound(oldest.begin); remaining != 0;) {
+            if (it->second.sequence == evicted) {
+                it = pieces.erase(it);
+                --remaining;
+            } else {
+                ++it;
+            }
         }
+    } else {
+        const auto found = degenerate.find(oldest.begin);
+        found->second.pop_front();
+        if (found->second.empty()) degenerate.erase(found);
     }
     entries.pop_front();
+    live.pop_front();
     ++evicted;
 }
 
@@ -52,20 +71,24 @@ std::optional<WrittenBuffer> WrittenBufferIndex::scan(std::uint64_t begin, std::
 }
 
 std::optional<WrittenBuffer> WrittenBufferIndex::Newest(std::uint64_t begin, std::uint64_t end) const {
-    if (end <= begin || ((end - 1) >> GranuleBits) - (begin >> GranuleBits) >= WideGranules) return scan(begin, end);
+    if (end <= begin) return scan(begin, end);
     std::optional<std::uint64_t> newest;
-    const auto consider = [&](const std::deque<std::uint64_t>& sequences) {
-        for (auto it = sequences.rbegin(); it != sequences.rend() && (!newest || *it > *newest); ++it) {
-            const auto& entry = entries[static_cast<std::size_t>(*it - evicted)];
-            if (begin < entry.end && entry.begin < end) {
-                newest = *it;
-                return;
+    const auto consider = [&](std::uint64_t sequence) {
+        if (!newest || sequence > *newest) newest = sequence;
+    };
+    auto it = pieces.upper_bound(begin);
+    if (it != pieces.begin()) {
+        const auto& before = std::prev(it)->second;
+        if (before.end > begin) consider(before.sequence);
+    }
+    for (; it != pieces.end() && it->first < end; ++it) consider(it->second.sequence);
+    for (auto at = degenerate.upper_bound(begin); at != degenerate.end() && at->first < end; ++at) {
+        for (auto sequence = at->second.rbegin(); sequence != at->second.rend() && (!newest || *sequence > *newest); ++sequence) {
+            if (begin < entries[static_cast<std::size_t>(*sequence - evicted)].end) {
+                newest = *sequence;
+                break;
             }
         }
-    };
-    consider(wideEntries);
-    for (auto granule = begin >> GranuleBits; granule <= (end - 1) >> GranuleBits; ++granule) {
-        if (const auto found = granules.find(granule); found != granules.end()) consider(found->second);
     }
     if (!newest) return std::nullopt;
     return entries[static_cast<std::size_t>(*newest - evicted)];
