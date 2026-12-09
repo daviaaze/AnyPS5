@@ -2,16 +2,21 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
+#include "../WatchedBlock.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,6 +34,7 @@ alignas(256) constexpr std::array<std::uint32_t, 20> VertexCode{
     0x7e060208u, 0x7e0802f2u, 0x7e0a02ffu, 0x44800000u, 0xf80000d1u, 0x00000005u, 0xf80008cfu, 0x04030201u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
 alignas(256) constexpr std::array<std::uint32_t, 8> PixelCode{0x7e000200u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 7> RecordWriterCode{0x7e000202u, 0x7e020203u, 0x7e040204u, 0x7e060280u, 0xdc7c8000u, 0x00000003u, 0xbf810000u};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
 alignas(256) std::array<std::uint32_t, 4> Record{3, 1, 0, 0};
 
@@ -56,10 +62,9 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> DrawCommands() {
+std::vector<std::uint32_t> DrawCommands(std::uint64_t records) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
-    const auto records = reinterpret_cast<std::uintptr_t>(Record.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
@@ -97,26 +102,28 @@ std::vector<std::uint32_t> DrawCommands() {
     return commands;
 }
 
+auto Capture(std::vector<std::uint32_t>& commands) {
+    ColorMemory.fill(Kept);
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+    return ColorMemory;
+}
+
 std::size_t Covered(const std::array<std::byte, 1024>& memory) {
     return static_cast<std::size_t>(std::count_if(memory.begin(), memory.end(), [](std::byte value) { return value != Kept; }));
 }
 
 void DrawsUseThePacketsWords() {
-    Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
-    Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
     const auto capture = [](std::uint32_t live, bool indirect, std::uint32_t baseLocation, std::uint32_t instanceLocation,
                             std::uint32_t firstVertex, std::uint32_t firstInstance) {
-        ColorMemory.fill(Kept);
         Record = {3, 1, firstVertex, firstInstance};
-        auto commands = DrawCommands();
+        auto commands = DrawCommands(reinterpret_cast<std::uintptr_t>(Record.data()));
         Append(commands, 0x76, {BaseVertexLocation, live});
         if (indirect) Append(commands, 0x24, {0, baseLocation, instanceLocation, 2});
         else Append(commands, 0x2d, {3, 2});
-        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
-        AgcDriverWaitIdle_nid_postfix();
-        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
-        return ColorMemory;
+        return Capture(commands);
     };
     const auto visible = capture(0, false, 0, 0, 0, 0);
     const auto covered = Covered(visible);
@@ -143,17 +150,83 @@ void DrawsUseThePacketsWords() {
             "the first indirect layout did not draw after the aliased records");
 }
 
+void ProduceRecord(std::vector<std::uint32_t>& commands, std::uint64_t records, std::uint32_t firstIndex) {
+    const auto kernel = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(RecordWriterCode.data()));
+    Append(commands, 0x76, {0x20c, static_cast<std::uint32_t>(kernel >> 8u), static_cast<std::uint32_t>(kernel >> 40u)});
+    Append(commands, 0x76, {0x207, 1, 1, 1});
+    Append(commands, 0x76, {0x212, 0, 5u << 1u});
+    Append(commands, 0x76, {0x240, static_cast<std::uint32_t>(records), static_cast<std::uint32_t>(records >> 32u), 3, 1, firstIndex});
+    Append(commands, 0x15, {1, 1, 1, 0x41});
 }
 
-int main() {
+void IndexedDrawsRespectTheBufferSize(std::byte* block) {
+    constexpr std::array<std::uint16_t, 9> indices{0, 1, 2, 0, 1, 2, 0, 1, 2};
+    constexpr std::uint32_t limit = 3;
+    auto* record = block + 256;
+    std::memcpy(block, indices.data(), sizeof(indices));
+    const auto indexAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block));
+    const auto records = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(record));
+    auto reference = DrawCommands(records);
+    Append(reference, 0x76, {BaseVertexLocation, 0});
+    Append(reference, 0x2d, {3, 2});
+    const auto visible = Capture(reference);
+    const auto covered = Covered(visible);
+    Require(covered != 0 && covered != visible.size(), "the in-bounds reference did not leave an edge through the target");
+
+    const auto capture = [&](bool indexed, std::uint32_t firstIndex) {
+        const std::array<std::uint32_t, 5> seed{firstIndex == 0 ? 0u : 3u, 1, 0, 0, 0};
+        std::memcpy(record, seed.data(), sizeof(seed));
+        auto commands = DrawCommands(records);
+        Append(commands, 0x76, {BaseVertexLocation, Clipped});
+        ProduceRecord(commands, records, firstIndex);
+        if (indexed) {
+            Append(commands, 0x2a, {0});
+            Append(commands, 0x26, {static_cast<std::uint32_t>(indexAddress), static_cast<std::uint32_t>(indexAddress >> 32u)});
+            Append(commands, 0x13, {limit});
+        }
+        Append(commands, indexed ? 0x25 : 0x24, {0, BaseVertexLocation, 0, indexed ? 0u : 2u});
+        const auto pixels = Capture(commands);
+        std::array<std::uint32_t, 3> produced{};
+        AgcDriver::GuestMemory::Read(records, std::as_writable_bytes(std::span(produced)), 4);
+        Require(produced == std::array<std::uint32_t, 3>{3, 1, firstIndex}, "the GPU did not write the requested indirect record");
+        return pixels;
+    };
+    Require(capture(false, 0) == visible, "the GPU-written non-indexed draw did not reproduce the visible reference");
+    Require(capture(true, 0) == visible, "the GPU-written indexed draw ending at INDEX_BUFFER_SIZE did not reproduce the visible reference");
+    std::string failures;
+    if (Covered(capture(true, 1)) != 0) failures += "an indexCount crossing INDEX_BUFFER_SIZE painted a triangle instead of being clamped to two indices\n";
+    if (Covered(capture(true, limit)) != 0) failures += "a firstIndex at INDEX_BUFFER_SIZE painted a triangle\n";
+    if (Covered(capture(true, 2 * limit)) != 0) failures += "a firstIndex past INDEX_BUFFER_SIZE painted a triangle\n";
+    Require(failures.empty(), failures);
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
+        const bool indexedBounds = argc == 2 && std::string_view(argv[1]) == "--indexed-bounds";
+        Require(argc == 1 || indexedBounds, "expected --indexed-bounds or no arguments");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        DrawsUseThePacketsWords();
+        Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+        Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+        if (indexedBounds) {
+            constexpr std::size_t blockBytes = 65536;
+            auto* block = static_cast<std::byte*>(AllocateWatched(blockBytes, blockBytes));
+            if (block == nullptr) {
+                std::puts("skipped: the indexed bounds fixture needs watched guest memory");
+                return VulkanTestSkipped;
+            }
+            GuestAllocations::Mutation().Add(block, blockBytes, true, true, true);
+            IndexedDrawsRespectTheBufferSize(block);
+        } else {
+            DrawsUseThePacketsWords();
+        }
         AgcDriverShutdown_nid_postfix();
-        std::puts("indirect draw register layouts and changing records match the direct references");
+        std::puts(indexedBounds ? "GPU-written indexed draw records respect INDEX_BUFFER_SIZE" :
+                                  "indirect draw register layouts and changing records match the direct references");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

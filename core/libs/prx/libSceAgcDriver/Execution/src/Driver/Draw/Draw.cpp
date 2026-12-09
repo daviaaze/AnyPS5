@@ -408,11 +408,11 @@ constexpr std::uint32_t NoDrawLocation = 0x280u;
 
 bool CanLowerDrawBase(const Pm4::DrawParameters& draw, const VulkanDevice& device) {
     static const bool enabled = std::getenv("APS5_NO_BASE_VERTEX_BUILTIN") == nullptr;
-    if (!enabled || !draw.indirect) return false;
+    if (!enabled || !draw.indirect || draw.indexed) return false;
     const auto& args = *draw.indirect;
     if (args.baseVertexLocation == args.startInstanceLocation ||
         (args.drawIndexEnabled && args.drawIndexLocation != NoDrawLocation) ||
-        (draw.indexed ? !args.indexLimitKnown : args.indxOffset != 0u)) return false;
+        args.indxOffset != 0u) return false;
     const auto support = device.DrawIndirectSupport();
     if ((args.startInstanceLocation != NoDrawLocation && !support.firstInstance) ||
         (args.countIndirect && (!support.count || (args.count > 1u && !support.multi)))) return false;

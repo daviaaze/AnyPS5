@@ -904,20 +904,19 @@ std::string Run(Fixture& fixture) {
         }
         const auto target = fixture.device->Target();
         if (target.spirvVersion >= 0x00010300u && std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityDrawParameters)) != target.supportedCapabilities.end()) {
-            const std::string what = "shared draw offsets lowered with base vertex -3 and start instance 7";
+            const std::string what = "shared draw offsets from a captured in-bounds record with base vertex -3 and start instance 7";
             constexpr auto negative = static_cast<std::uint32_t>(-3);
-            const std::array<std::uint32_t, 5> record{Vertices, Instances, 0u, negative, 7u};
-            std::copy(record.begin(), record.end(), fixture.Records());
+            const AgcDriver::Pm4::DrawArguments record{Vertices, Instances, 0u, negative, 7u};
             const auto raisedAddress = fixture.GuestIndices(RaisedIndices);
             const std::array<std::uint32_t, Vertices> raised{RaisedIndices[0], RaisedIndices[1], RaisedIndices[2]};
             const auto vertex = fixture.Vertex(VertexCode, staleUserData, false, true);
             AgcDriver::Pm4::DrawParameters draw{raisedAddress, static_cast<std::uint32_t>(RaisedIndices.size()), 2, 0, 0, true, 0, 0};
             draw.indirect = indexedIndirect;
+            draw.indirect->capturedRecords = std::make_shared<const std::vector<AgcDriver::Pm4::DrawArguments>>(1, record);
             failures += Classified(fixture, what, vertex, staleUserData, draw, std::nullopt, Rule::InPlace);
             fixture.Place(negative, raised, 7u);
             fixture.Draw(vertex, draw);
             failures += fixture.Check(what, raised, negative, 7u, true);
-            std::copy(indexedRecord.begin(), indexedRecord.end(), fixture.Records());
         }
         {
             const std::string what = "indexed indirect record whose packet names no register for its offsets, user data s16 0x51, s17 0x62";
