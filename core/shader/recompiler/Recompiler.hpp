@@ -291,6 +291,8 @@ struct ShaderVertexStageInfo {
     float pointSize = 1.0f;
     float pointSizeMin = 0.0f;
     float pointSizeMax = 0.0f;
+    std::int32_t drawBaseVertexSgpr = -1;
+    std::int32_t drawBaseInstanceSgpr = -1;
 };
 
 struct ShaderFloatMode {

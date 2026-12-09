@@ -110,12 +110,13 @@ std::uint64_t DrawShaderSetKey(const QueueState& queue, const ShaderRegistry& re
     return key;
 }
 
-std::uint64_t Driver::drawIdentityKey(const QueueState& queue, const ShaderRegistry& registry) {
+std::uint64_t Driver::drawIdentityKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t indirectShape) {
     std::uint64_t key = 0x84222325cbf29ce4ull;
     const auto mix = [&](std::uint64_t value) {
         key ^= value;
         key *= 0x100000001b3ull;
     };
+    if (indirectShape != 0) mix(indirectShape);
     for (const auto base : {0x008u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
         const auto high = queue.shader.find(base + 1);
@@ -140,7 +141,7 @@ std::uint64_t Driver::drawIdentityKey(const QueueState& queue, const ShaderRegis
     return key == 0 ? 1 : key;
 }
 
-std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t deviceSerial, std::uint64_t* shape, std::array<std::uint64_t, 5>* components, const DrawRelocation* relocation, std::uint64_t* alias) {
+std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t deviceSerial, std::uint64_t* shape, std::array<std::uint64_t, 5>* components, const DrawRelocation* relocation, std::uint64_t* alias, std::uint64_t indirectShape) {
     const bool aliased = alias != nullptr && relocation != nullptr && !relocation->words.empty();
     bool readable = true;
     std::uint64_t other = 0x6c62272e07bb0142ull;
@@ -178,6 +179,10 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
     }
     mix(deviceSerial);
     mix(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
+    if (indirectShape != 0) {
+        mix(indirectShape);
+        if (aliased) mixOther(indirectShape);
+    }
     if (aliased) mixOther(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
     for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
@@ -226,7 +231,7 @@ void Driver::traceDrawKeyLookup(const std::array<std::uint64_t, 5>& components, 
 
 bool Driver::sameVertexInfo(const ShaderRecompiler::ShaderVertexStageInfo& a, const ShaderRecompiler::ShaderVertexStageInfo& b) {
     if (a.resourcesNum != b.resourcesNum || a.fetchAttribReg != b.fetchAttribReg || a.fetchBufferReg != b.fetchBufferReg || a.fetchEmbedded != b.fetchEmbedded || a.paClVsOutCntl != b.paClVsOutCntl || a.pointList != b.pointList || a.pointSize != b.pointSize || a.pointSizeMin != b.pointSizeMin || a.pointSizeMax != b.pointSizeMax) return false;
-    if (a.depthRemapMode != b.depthRemapMode) return false;
+    if (a.depthRemapMode != b.depthRemapMode || a.drawBaseVertexSgpr != b.drawBaseVertexSgpr || a.drawBaseInstanceSgpr != b.drawBaseInstanceSgpr) return false;
     for (std::uint32_t i = 0; i < a.resourcesNum && i < a.resources.size(); ++i) {
         if (a.resources[i].fields != b.resources[i].fields) return false;
         const auto& x = a.resourcesDst[i];

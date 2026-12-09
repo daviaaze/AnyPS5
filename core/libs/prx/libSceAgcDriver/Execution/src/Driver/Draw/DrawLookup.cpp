@@ -7,7 +7,7 @@
 
 namespace AgcDriver::DriverDetail {
 
-void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData) {
+void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, const Pm4::DrawParameters::IndirectDraw* drawBase, std::uint64_t indirectShape, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData) {
     using Role = ShaderRecompiler::ProgramRole;
     const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
     const bool hasFragment = std::ranges::any_of(programs, [](const DrawProgram& program) { return program.binary.stage == ShaderRecompiler::ShaderStage::Fragment; });
@@ -19,6 +19,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 drawKey *= 0x100000001b3ull;
             };
             mix(localDevice->Serial());
+            if (indirectShape != 0) mix(indirectShape);
             mix(static_cast<std::uint64_t>(graphics.stages.path));
             mix(graphics.stages.registerValue);
             mix(graphics.stages.vertexWaveSize);
@@ -60,6 +61,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 mix(std::bit_cast<std::uint32_t>(vertex.pointSize));
                 mix(std::bit_cast<std::uint32_t>(vertex.pointSizeMin));
                 mix(std::bit_cast<std::uint32_t>(vertex.pointSizeMax));
+                mix(static_cast<std::uint32_t>(vertex.drawBaseVertexSgpr));
+                mix(static_cast<std::uint32_t>(vertex.drawBaseInstanceSgpr));
                 for (std::uint32_t r = 0; r < vertex.resourcesNum; ++r) {
                     for (const auto field : vertex.resources[r].fields) mix(field);
                     const auto& destination = vertex.resourcesDst[r];
@@ -154,6 +157,11 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                     bool anyLayout = false;
                     for (std::size_t rank = 0; rank < variants.size(); ++rank) {
                         const auto& variant = variants[rank];
+                        if (i == 0) {
+                            const auto* info = variant->vertexInfo.get();
+                            if ((info != nullptr ? info->drawBaseVertexSgpr : -1) != (drawBase != nullptr ? drawBase->baseVertexSgpr : -1) ||
+                                (info != nullptr ? info->drawBaseInstanceSgpr : -1) != (drawBase != nullptr ? drawBase->startInstanceSgpr : -1)) continue;
+                        }
                         if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
                         if (variant->pushOffset != cursor || variant->compiled->pushConstants.size() > pushBudget) continue;
                         if (programs[i].binary.stage == ShaderRecompiler::ShaderStage::Mesh && !std::equal(variant->meshIndexDescriptor.begin(), variant->meshIndexDescriptor.end(), programs[i].userData.begin() + ShaderRecompiler::MeshIndexBufferUserWord)) {

@@ -17,6 +17,7 @@
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <atomic>
 #include <array>
 #include <algorithm>
@@ -173,6 +174,8 @@ struct DrawTail {
     DrawPhaseTiming phaseTiming{false, phaseMs, phaseLap};
     Pm4::DrawParameters drawParameters{};
     Pm4::DrawParameters resolvedParameters{};
+    bool lowerDrawBase = false;
+    bool unprovenIndirectWords = false;
     std::vector<DrawUserPatch> userPatches;
     bool pipelined = false;
     bool traceIndirect = false;
@@ -229,6 +232,12 @@ struct DrawTail {
     std::string ownRejected;
     GpuLock* gpuLock = nullptr;
     GpuLock ownLock{GuestMemory::GpuMutex(), std::defer_lock};
+
+    void ApplyDrawBase(std::size_t stage) {
+        if (stage != 0 || !lowerDrawBase) return;
+        vertexInfos[stage]->drawBaseVertexSgpr = drawParameters.indirect->baseVertexSgpr;
+        vertexInfos[stage]->drawBaseInstanceSgpr = drawParameters.indirect->startInstanceSgpr;
+    }
 };
 
 namespace {
@@ -395,6 +404,41 @@ std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
     return HostThreadLocal<std::unordered_map<std::uint64_t, bool>, CpuIndirectProgramsStorage>();
 }
 
+constexpr std::uint32_t NoDrawLocation = 0x280u;
+
+bool CanLowerDrawBase(const Pm4::DrawParameters& draw, const VulkanDevice& device) {
+    static const bool enabled = std::getenv("APS5_NO_BASE_VERTEX_BUILTIN") == nullptr;
+    if (!enabled || !draw.indirect) return false;
+    const auto& args = *draw.indirect;
+    if (args.baseVertexLocation == args.startInstanceLocation ||
+        (args.drawIndexEnabled && args.drawIndexLocation != NoDrawLocation) ||
+        (draw.indexed ? !args.indexLimitKnown : args.indxOffset != 0u)) return false;
+    const auto support = device.DrawIndirectSupport();
+    if ((args.startInstanceLocation != NoDrawLocation && !support.firstInstance) ||
+        (args.countIndirect && (!support.count || (args.count > 1u && !support.multi)))) return false;
+    struct DrawBaseSupportStorage {};
+    auto& known = HostThreadLocal<std::optional<std::pair<std::uint64_t, bool>>, DrawBaseSupportStorage>();
+    const auto serial = device.Serial();
+    if (!known || known->first != serial) {
+        const auto target = device.Target();
+        const bool supported = target.spirvVersion >= 0x00010300u &&
+            std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityDrawParameters)) != target.supportedCapabilities.end();
+        known.emplace(serial, supported);
+    }
+    return known->second;
+}
+
+std::uint64_t IndirectDrawShape(const Pm4::DrawParameters& draw, bool lowerDrawBase) {
+    if (!draw.indirect) return 0;
+    const auto& args = *draw.indirect;
+    auto key = (std::uint64_t{args.baseVertexLocation} << 32u) | args.startInstanceLocation;
+    const auto mix = [&](std::uint64_t word) { key = (key ^ word) * 0x100000001b3ull; };
+    mix((std::uint64_t{args.indxOffset} << 32u) | args.count);
+    mix((std::uint64_t{args.stride} << 32u) | args.drawIndexLocation);
+    mix((args.opcode << 4u) | (args.drawIndexEnabled ? 8u : 0u) | (args.countIndirect ? 4u : 0u) | (args.indexLimitKnown ? 2u : 0u) | (lowerDrawBase ? 1u : 0u));
+    return key == 0 ? 1 : key;
+}
+
 }
 
 DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
@@ -481,7 +525,9 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     timing.Mark("device_setup");
     phaseTiming.Phase(DrawRowVectors);
 
+    const bool canLowerDrawBase = CanLowerDrawBase(drawParameters, *localDevice);
     const bool useDrawEntries = drawEntries() && !ShaderRecompiler::DebugProbeActive() && !dumpGraphics && dumpTarget == 0 && dumpSlot1 == 0 && drawEntriesThisDraw();
+    const auto indirectShape = useDrawEntries ? IndirectDrawShape(drawParameters, canLowerDrawBase) : 0;
     tail.registerKey = useDrawEntries && registerKeyEnabled();
     const bool registerKey = tail.registerKey;
     auto& drawKey = tail.drawKey;
@@ -498,7 +544,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         bool aliasFirst = false;
         if (drawRelocationEnabled()) {
             if (DrawFinisher::Busy() && drawRelocationPending.key != 0) DrawFinisher::Get().Drain();
-            drawIdentity = drawIdentityKey(queue, *submission.shaders);
+            drawIdentity = drawIdentityKey(queue, *submission.shaders, indirectShape);
             std::lock_guard cacheLock(drawCacheMutex);
             learnPendingRelocation();
             const auto known = drawRelocations.find(drawIdentity);
@@ -509,7 +555,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 aliasFirst = relocation != nullptr && trial.productive;
             }
         }
-        drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCache() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr);
+        drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCache() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr, indirectShape);
         DrawPipeline::NoteDrawKey(drawKey, shapeKey);
         if (DrawFinisher::Busy()) {
             bool shapeMatters = false;
@@ -534,7 +580,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             ++drawEntryCounters.absent;
             if (relocation != nullptr && !aliasFirst) {
                 cacheLock.unlock();
-                drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), nullptr, nullptr, relocation.get(), &drawAlias);
+                drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), nullptr, nullptr, relocation.get(), &drawAlias, indirectShape);
                 cacheLock.lock();
             }
             if (drawIdentity != 0) drawRelocationPending = {drawKey, drawAlias, drawIdentity};
@@ -632,7 +678,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const bool emptyIndirectSkip = EmptyIndirectSkip();
     auto& cpuIndirectPrograms = CpuIndirectPrograms();
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
-    if (emptyIndirectSkip && drawParameters.indirect && !programs.empty()) {
+    if (emptyIndirectSkip && drawParameters.indirect && !graphics.quadList && !programs.empty()) {
         const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
         if (known != cpuIndirectPrograms.end() && known->second) {
             const auto& indirect = *drawParameters.indirect;
@@ -670,21 +716,23 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     }
     phaseTiming.Phase(DrawRowDecode);
 
-    const auto locate = [&](std::uint32_t location) -> std::optional<std::pair<std::size_t, std::size_t>> {
-        const auto words = UserDataWords(programs, roles, location);
-        if (words.empty()) return std::nullopt;
-        return words.front();
-    };
     if (drawParameters.indirect) {
         auto& indirect = *drawParameters.indirect;
+        const bool vertexPath = graphics.stages.path == Graphics::ShaderPath::Vertex && !graphics.rectList && programs.front().binary.stage == Stage::Vertex;
         const auto sgprOf = [&](std::uint32_t location) -> std::int32_t {
-            const auto word = locate(location);
-            if (!word || word->first != 0) return -1;
-            return static_cast<std::int32_t>(programs.front().firstUserSgpr + word->second);
+            if (location == NoDrawLocation) return -1;
+            const auto words = UserDataWords(programs, roles, location);
+            if (vertexPath && (words.size() != 1 || words.front().first != 0)) tail.unprovenIndirectWords = true;
+            if (words.empty() || words.front().first != 0) return -1;
+            return static_cast<std::int32_t>(programs.front().firstUserSgpr + words.front().second);
         };
         indirect.baseVertexSgpr = sgprOf(indirect.baseVertexLocation);
         indirect.startInstanceSgpr = sgprOf(indirect.startInstanceLocation);
-        indirect.drawIndexSgpr = sgprOf(indirect.drawIndexLocation);
+        indirect.drawIndexSgpr = indirect.drawIndexEnabled ? sgprOf(indirect.drawIndexLocation) : -1;
+        tail.unprovenIndirectWords |= indirect.baseVertexSgpr >= 0 && indirect.baseVertexSgpr == indirect.startInstanceSgpr;
+        tail.lowerDrawBase = canLowerDrawBase && vertexPath && !graphics.quadList && !tail.unprovenIndirectWords &&
+            (indirect.baseVertexSgpr >= 0 || indirect.startInstanceSgpr >= 0);
+        tail.resolvedParameters = drawParameters;
     }
     if (DrawFinisher::Busy()) {
         const bool drain = !DrawFinisher::Overlap();
@@ -715,6 +763,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, readRegister(queue.context, 0x207), program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
             Graphics::ApplyPointSize(graphics, *vertexInfos[i]);
+            tail.ApplyDrawBase(i);
         }
     };
     if (!registerKey) {
@@ -756,7 +805,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.stageEntries = useDrawEntries && !(graphics.stages.tessellation && !drawParameters.indirect && drawParameters.instanceCount > 1u);
     const bool stageEntries = tail.stageEntries;
     try {
-        lookupDraw(submission, localDevice, graphics, pixel, programs, roles, vertexInfos, stageEntries, registerKey, profile, drawKey, entry, matched, matchedRegions, drawHit, verifyHit, phaseTiming, phaseMs, dataEntry, dataCandidates, stageData);
+        lookupDraw(submission, localDevice, graphics, pixel, programs, roles, vertexInfos, tail.lowerDrawBase ? &*drawParameters.indirect : nullptr, indirectShape, stageEntries, registerKey, profile, drawKey, entry, matched, matchedRegions, drawHit, verifyHit, phaseTiming, phaseMs, dataEntry, dataCandidates, stageData);
     } catch (...) {
         TraceDrawAttemptException(traceToken, "lookup", submission.serial, submission.queue, packetOffset, std::current_exception());
         throw;
@@ -996,15 +1045,6 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto descriptor = Graphics::MeshIndexBufferDescriptor(parameters);
         std::copy(descriptor.begin(), descriptor.end(), words.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
     };
-    const auto locate = [&](std::uint32_t location) -> std::optional<std::pair<std::size_t, std::size_t>> {
-        if (location == 0x280u) return std::nullopt;
-        for (std::size_t i = 0; i < programs.size(); ++i) {
-            if (roles[i] == Role::Fragment || roles[i] == Role::GeometryBack || location < programs[i].userDataBase) continue;
-            const auto word = location - programs[i].userDataBase + (8u - programs[i].firstUserSgpr);
-            if (word < programs[i].userData.size()) return std::make_pair(i, static_cast<std::size_t>(word));
-        }
-        return std::nullopt;
-    };
     const auto decodeVertexInfo = [&](std::size_t i) {
         const auto& program = programs[i];
         if (program.binary.stage == Stage::Fragment || roles[i] == Role::GeometryBack) return;
@@ -1014,6 +1054,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
             Graphics::ApplyPointSize(graphics, *vertexInfos[i]);
+            tail.ApplyDrawBase(i);
         }
     };
     const auto fold = [&](const ShaderRecompiler::RecompileResult& main, Pm4::DrawParameters& parameters) { FoldDrawOffsets(main, programs.front(), parameters); };
@@ -1076,6 +1117,12 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         throw std::runtime_error(message);
     };
     std::optional<Graphics::IndirectDrawPath> indirectCpu;
+    const auto restartWithoutDrawBase = [&] {
+        tail.lowerDrawBase = false;
+        tail.stageEntries = false;
+        restartFinishedDraw(tail);
+        return finishDraw(tail, timing);
+    };
     std::size_t completedSubdraws = 0;
     std::vector<std::uint32_t> pushOffsets(programs.size(), 0);
     std::optional<ShaderRecompiler::MeshBarycentricLayout> meshBarycentrics;
@@ -1124,6 +1171,27 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& result = *programResults[i];
         if (i == 0 && drawParameters.indirect) {
             indirectCpu = ClassifyIndirectDraw(result, graphics, programs.front(), localDevice, drawParameters, traceIndirect);
+            if (!indirectCpu && graphics.stages.path == Graphics::ShaderPath::Vertex) {
+                const auto& indirect = *drawParameters.indirect;
+                const auto& capture = stageCaptures[i].capture;
+                const auto walked = capture != nullptr && capture->plan != nullptr && capture->plan->srtPlanComplete
+                    ? stageCaptures[i].userDataUse.asBase | stageCaptures[i].userDataUse.asValue
+                    : capture == nullptr && matched[i] != nullptr ? matched[i]->userWordsWalked : ~std::uint64_t{0};
+                const auto unproven = [&](std::int32_t sgpr) {
+                    if (sgpr < 0) return false;
+                    const auto word = static_cast<std::uint32_t>(sgpr) - program.firstUserSgpr;
+                    const auto& info = vertexInfos[i];
+                    if (info && info->fetchEmbedded) {
+                        const auto attributeWord = static_cast<std::uint32_t>(info->fetchAttribReg) + program.hiddenUserWords;
+                        const auto bufferWord = static_cast<std::uint32_t>(info->fetchBufferReg) + program.hiddenUserWords;
+                        if (word - attributeWord < 2u || word - bufferWord < 2u) return true;
+                    }
+                    return word >= ShaderRecompiler::SrtUserDataUse::TrackedWords || (walked >> word & 1u) != 0;
+                };
+                tail.unprovenIndirectWords |= unproven(indirect.baseVertexSgpr) || unproven(indirect.startInstanceSgpr);
+                if (tail.unprovenIndirectWords) indirectCpu = Graphics::IndirectDrawPath::NotFolded;
+            }
+            if (tail.lowerDrawBase && indirectCpu) return restartWithoutDrawBase();
             if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = indirectCpu.has_value() && *indirectCpu != Graphics::IndirectDrawPath::QuadList;
         } else if (i == 0) {
             fold(result, drawParameters);
@@ -1136,6 +1204,13 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             TraceMaterializationFailure(trace.token, submission, packetOffset, "push-constant-validation", completedSubdraws, std::current_exception());
             throw;
         }
+    }
+
+    const bool lastVertexPatches = programs.size() == 2u && programResults[0] != nullptr && programResults[1] != nullptr && Graphics::LastVertexPatches(graphics, stages, localDevice->ProvokingVertexLast(), localDevice->Target().tessellation.has_value(), localDevice->PrimitiveListRestart(), drawParameters.indexed);
+    if (tail.lowerDrawBase && graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && programs.size() == 2u && programResults[1] != nullptr &&
+        (lastVertexPatches || programResults[1]->barycentricEmulation.active) &&
+        !Graphics::BarycentricGeometryRoute(*programResults[0], lastVertexPatches, localDevice->GeometryLimits().has_value(), localDevice->Target().tessellation.has_value())) {
+        return restartWithoutDrawBase();
     }
 
     if (stageDataVerified != 0) {
@@ -1228,7 +1303,6 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         require(evaluation != stages.end(), "tessellation followed by a geometry stage has no domain program");
         stages.insert(std::next(evaluation), Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
     }
-    const bool lastVertexPatches = programs.size() == 2u && programResults[0] != nullptr && programResults[1] != nullptr && Graphics::LastVertexPatches(graphics, stages, localDevice->ProvokingVertexLast(), localDevice->Target().tessellation.has_value(), localDevice->PrimitiveListRestart(), drawParameters.indexed);
     if (lastVertexPatches && !programResults[1]->barycentricEmulation.active) {
         forcedBarycentrics = true;
         const auto pushBytes = programResults[1]->pushConstants.size();
@@ -1336,7 +1410,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 return shader.program != nullptr && (shader.stage == Stage::Vertex || shader.stage == Stage::Fragment) && shader.program->stencilReferences.empty() && !shader.program->functionLdsBuffer;
             }) && !Graphics::ShadersWriteMemory(stages);
         };
-        if (uniformRecords && *indirectCpu == Graphics::IndirectDrawPath::NotFolded && !indirect.drawIndexEnabled &&
+        if (uniformRecords && *indirectCpu == Graphics::IndirectDrawPath::NotFolded && !indirect.drawIndexEnabled && !tail.unprovenIndirectWords &&
             !graphics.rectList && !graphics.quadList && !graphics.primitiveRestart && !graphics.stages.mesh && !graphics.stages.tessellation &&
             graphics.stages.path == Graphics::ShaderPath::Vertex && !graphics.depthBiasPerFace &&
             !Graphics::SplitsAlternateAlpha(graphics) && plainStages()) {
@@ -1694,6 +1768,7 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
         tail.vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
         tail.vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
         Graphics::ApplyPointSize(graphics, *tail.vertexInfos[i]);
+        tail.ApplyDrawBase(i);
     }
     tail.shaderMemory = std::make_unique<ShaderMemory>(tail.memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
 }

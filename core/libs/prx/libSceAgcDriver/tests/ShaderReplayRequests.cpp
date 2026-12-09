@@ -108,6 +108,17 @@ int main(int argc, char** argv) try {
         file << RequestSerializer{}.Serialize(vertex);
         if (!file) throw std::runtime_error("cannot write synthetic replay request");
     }
+    vertex.graphics = GraphicsCompileContext{};
+    vertex.graphics->emulateBarycentrics = true;
+    for (const auto& [base, instance] : {std::tuple{-1, -1}, std::tuple{5, -1}, std::tuple{-1, 6}, std::tuple{5, 6}}) {
+        vertex.context.vertex->drawBaseVertexSgpr = base;
+        vertex.context.vertex->drawBaseInstanceSgpr = instance;
+        const auto replay = RequestSerializer{}.Deserialize(RequestSerializer{}.Serialize(vertex));
+        const auto& stage = replay.request.context.vertex;
+        if (!stage || stage->drawBaseVertexSgpr != base || stage->drawBaseInstanceSgpr != instance ||
+            !replay.request.graphics || !replay.request.graphics->emulateBarycentrics)
+            throw std::runtime_error("vertex replay lost indirect draw registers or barycentric emulation");
+    }
     std::puts("synthetic guarded replay requests written");
     return 0;
 } catch (const std::exception& error) {

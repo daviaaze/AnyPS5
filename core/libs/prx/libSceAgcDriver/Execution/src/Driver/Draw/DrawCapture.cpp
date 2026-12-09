@@ -382,6 +382,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                 }
             }
             tagVariantRuns(*variant, regions, use, relocatable, programs[i].hiddenUserWords, stageCapture.supplied);
+            if (stageCapture.capture->plan == nullptr || !stageCapture.capture->plan->srtPlanComplete) variant->userWordsWalked = ~std::uint64_t{0};
             variant->decodePointerWords = decodePointerWords & variant->relocatableWords;
             if (relocatable) tagUserValueWords(*variant, programs[i]);
             if (drawStageDataHits() && stageCapture.capture != nullptr && !stageCapture.capture->readTrace.leaves.empty()) recordStageDataPositions(*variant, *stageCapture.capture, decodeReads[i]);

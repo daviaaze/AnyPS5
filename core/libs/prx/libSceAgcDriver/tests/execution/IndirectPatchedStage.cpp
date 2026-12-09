@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -20,6 +21,7 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::byte Kept{0x40};
 constexpr std::uint32_t BaseVertexLocation = 0x8c;
+constexpr std::uint32_t OtherLocation = 0x8d;
 constexpr std::uint32_t Clipped = 0x40000000u;
 
 alignas(256) constexpr std::array<std::uint32_t, 20> VertexCode{
@@ -27,10 +29,8 @@ alignas(256) constexpr std::array<std::uint32_t, 20> VertexCode{
     0x7e060208u, 0x7e0802f2u, 0x7e0a02ffu, 0x44800000u, 0xf80000d1u, 0x00000005u, 0xf80008cfu, 0x04030201u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
 alignas(256) constexpr std::array<std::uint32_t, 8> PixelCode{0x7e000200u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
-alignas(256) std::array<std::byte, 1024> DirectMemory{};
-alignas(256) std::array<std::byte, 1024> PatchedInMemory{};
-alignas(256) std::array<std::byte, 1024> PatchedOutMemory{};
-alignas(256) std::array<std::uint32_t, 8> Records{3, 1, 0, 0, 3, 1, Clipped, 0};
+alignas(256) std::array<std::byte, 1024> ColorMemory{};
+alignas(256) std::array<std::uint32_t, 4> Record{3, 1, 0, 0};
 
 struct Header {
     Shader shader{};
@@ -56,10 +56,10 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> DrawThree() {
+std::vector<std::uint32_t> DrawCommands() {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
-    const auto records = reinterpret_cast<std::uintptr_t>(Records.data());
+    const auto records = reinterpret_cast<std::uintptr_t>(Record.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
@@ -82,7 +82,7 @@ std::vector<std::uint32_t> DrawThree() {
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
     };
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> shader{
-        {0xc8, static_cast<std::uint32_t>(vertex >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertex >> 40u)}, {0x8b, 1u << 1u},
+        {0xc8, static_cast<std::uint32_t>(vertex >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertex >> 40u)}, {0x8b, 2u << 1u}, {OtherLocation, 0},
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, 1u << 1u}, {0x00c, std::bit_cast<std::uint32_t>(1.0f)},
     };
     std::vector<std::uint32_t> commands;
@@ -91,18 +91,9 @@ std::vector<std::uint32_t> DrawThree() {
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
     Append(commands, 0x11, {1, static_cast<std::uint32_t>(records), static_cast<std::uint32_t>(records >> 32u)});
-    const auto target = [&](std::array<std::byte, 1024>& memory, std::uint32_t userWord) {
-        const auto color = reinterpret_cast<std::uintptr_t>(memory.data());
-        Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(color >> 8u)});
-        Append(commands, 0x69, {0x390, static_cast<std::uint32_t>(color >> 40u)});
-        Append(commands, 0x76, {BaseVertexLocation, userWord});
-    };
-    target(DirectMemory, 0);
-    Append(commands, 0x2d, {3, 2});
-    target(PatchedInMemory, Clipped);
-    Append(commands, 0x24, {0, BaseVertexLocation, 0, 2});
-    target(PatchedOutMemory, 0);
-    Append(commands, 0x24, {16, BaseVertexLocation, 0, 2});
+    const auto color = reinterpret_cast<std::uintptr_t>(ColorMemory.data());
+    Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(color >> 8u)});
+    Append(commands, 0x69, {0x390, static_cast<std::uint32_t>(color >> 40u)});
     return commands;
 }
 
@@ -110,23 +101,46 @@ std::size_t Covered(const std::array<std::byte, 1024>& memory) {
     return static_cast<std::size_t>(std::count_if(memory.begin(), memory.end(), [](std::byte value) { return value != Kept; }));
 }
 
-void PatchedStagesDrawWithTheirRecordsWords() {
-    DirectMemory.fill(Kept);
-    PatchedInMemory.fill(Kept);
-    PatchedOutMemory.fill(Kept);
+void DrawsUseThePacketsWords() {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
-    auto commands = DrawThree();
-    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-    Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
-    AgcDriverWaitIdle_nid_postfix();
-    const auto direct = Covered(DirectMemory);
-    Require(direct != 0 && direct != DirectMemory.size(), "the direct draw with depth 0 covered " + std::to_string(direct) + " of " + std::to_string(DirectMemory.size()) + " bytes, expected an edge through the target");
-    for (std::size_t index = 0; index < DirectMemory.size(); ++index) {
-        Require(PatchedInMemory[index] == DirectMemory[index], "byte " + std::to_string(index) + " of the indirect draw whose record sets depth 0 over a clipped register value is " + std::to_string(static_cast<unsigned>(PatchedInMemory[index])) + ", the direct draw wrote " + std::to_string(static_cast<unsigned>(DirectMemory[index])));
+    const auto capture = [](std::uint32_t live, bool indirect, std::uint32_t baseLocation, std::uint32_t instanceLocation,
+                            std::uint32_t firstVertex, std::uint32_t firstInstance) {
+        ColorMemory.fill(Kept);
+        Record = {3, 1, firstVertex, firstInstance};
+        auto commands = DrawCommands();
+        Append(commands, 0x76, {BaseVertexLocation, live});
+        if (indirect) Append(commands, 0x24, {0, baseLocation, instanceLocation, 2});
+        else Append(commands, 0x2d, {3, 2});
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        return ColorMemory;
+    };
+    const auto visible = capture(0, false, 0, 0, 0, 0);
+    const auto covered = Covered(visible);
+    Require(covered != 0 && covered != visible.size(), "the direct draw with depth 0 did not leave an edge through the target");
+    const auto clipped = capture(Clipped, false, 0, 0, 0, 0);
+    Require(Covered(clipped) == 0, "the direct draw at the clipped depth did not leave the target untouched");
+
+    for (const auto& [base, instance] : {std::pair{BaseVertexLocation, OtherLocation}, std::pair{OtherLocation, BaseVertexLocation}}) {
+        const bool usesVertex = base == BaseVertexLocation;
+        const auto layout = usesVertex ? "base vertex" : "start instance";
+        for (int draw = 0; draw < 3; ++draw) {
+            Require(capture(0, true, base, instance, 0, 0) == visible, std::string(layout) + " did not reproduce the visible reference");
+        }
+        Require(capture(0, true, base, instance, usesVertex ? Clipped : 0, usesVertex ? 0 : Clipped) == clipped,
+                std::string(layout) + " reused the old record's value for the same state");
+        Require(capture(Clipped, true, base, instance, 0, 0) == visible, std::string(layout) + " used the live clipped value instead of the record");
+        Require(capture(Clipped, false, 0, 0, 0, 0) == clipped, "a direct draw reused the preceding indirect variant");
     }
-    const auto out = Covered(PatchedOutMemory);
-    Require(out == 0, "the indirect draw whose record sets a clipped depth over a register value of 0 covered " + std::to_string(out) + " bytes, expected none");
+    Require(capture(Clipped, true, BaseVertexLocation, BaseVertexLocation, Clipped, 0) == visible,
+            "a record writing the same SGPR twice did not draw with the last write");
+    Require(capture(0, true, BaseVertexLocation, BaseVertexLocation, 0, Clipped) == clipped,
+            "a record writing the same SGPR twice ignored the clipped last write");
+    Require(capture(0, true, BaseVertexLocation, OtherLocation, 0, 0) == visible,
+            "the first indirect layout did not draw after the aliased records");
 }
 
 }
@@ -137,9 +151,9 @@ int main() {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        PatchedStagesDrawWithTheirRecordsWords();
+        DrawsUseThePacketsWords();
         AgcDriverShutdown_nid_postfix();
-        std::puts("CPU-path indirect draws drew with the user data word their records patched");
+        std::puts("indirect draw register layouts and changing records match the direct references");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

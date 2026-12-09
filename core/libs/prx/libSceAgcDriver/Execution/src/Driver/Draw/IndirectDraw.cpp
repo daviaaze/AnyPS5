@@ -50,6 +50,7 @@ std::optional<Graphics::IndirectDrawPath> Driver::ClassifyIndirectDraw(const Sha
     if (indirect.countIndirect && !support.count) fail(Path::FeatureGap);
     if (graphics.rectList && drawParameters.indexed && !support.indexedPatches) fail(Path::FeatureGap);
     if (indirect.countIndirect && indirect.count > 1 && !support.multi) fail(Path::FeatureGap);
+    if (indirect.baseVertexSgpr >= 0 && indirect.baseVertexSgpr == indirect.startInstanceSgpr) fail(Path::NotFolded);
     const auto dimension = [&](std::int32_t k, std::int32_t p, bool shared, bool conflict, std::uint32_t x, Rule& rule, std::uint32_t& constant) {
         if (p < 0) {
             rule = Rule::Constant;

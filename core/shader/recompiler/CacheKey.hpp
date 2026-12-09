@@ -60,6 +60,7 @@ public:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendDrawBaseContext(key, request);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
@@ -106,10 +107,18 @@ private:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendDrawBaseContext(key, request);
         append(key, request.target);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
         append(key, RayTracingMiss());
+    }
+
+    static void appendDrawBaseContext(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (request.shader.stage != ShaderStage::Vertex || !request.context.vertex) return;
+        const auto& vertex = *request.context.vertex;
+        if (vertex.drawBaseVertexSgpr < 0 && vertex.drawBaseInstanceSgpr < 0) return;
+        append(key, request.graphics && (request.graphics->mesh || request.graphics->tessellation));
     }
 
     static void appendFallbacks(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -293,6 +302,8 @@ private:
         append(key, std::bit_cast<std::uint32_t>(value.pointSize));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMin));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMax));
+        append(key, value.drawBaseVertexSgpr);
+        append(key, value.drawBaseInstanceSgpr);
         if (value.resourcesNum > value.resources.size()) throw std::runtime_error("Shader cache: invalid vertex resource count");
         append(key, value.resourcesNum);
         for (std::uint32_t i = 0; i < value.resourcesNum; ++i) {
