@@ -904,7 +904,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 68u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1376,7 +1376,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{68u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{69u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1422,11 +1422,50 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifyDrawBaseRegisters() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader.stage = ShaderRecompiler::ShaderStage::Vertex;
+    request.context.vertex.emplace();
+    request.graphics.emplace();
+    request.graphics->emulateBarycentrics = true;
+    const auto legacy = serializer.Serialize(request);
+    auto& vertex = *request.context.vertex;
+    vertex.drawBaseVertexSgpr = 16;
+    vertex.drawBaseInstanceSgpr = 0;
+    const auto encoded = serializer.Serialize(request);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.vertex.has_value());
+    Require(replay.request.context.vertex->drawBaseVertexSgpr == 16 && replay.request.context.vertex->drawBaseInstanceSgpr == 0);
+    Require(replay.request.graphics && replay.request.graphics->emulateBarycentrics);
+
+    vertex.drawBaseVertexSgpr = -1;
+    const auto single = serializer.Deserialize(serializer.Serialize(request));
+    Require(single.request.context.vertex.has_value());
+    Require(single.request.context.vertex->drawBaseVertexSgpr == -1 && single.request.context.vertex->drawBaseInstanceSgpr == 0);
+
+    const auto old = serializer.Deserialize(legacy);
+    Require(old.request.context.vertex.has_value());
+    Require(old.request.context.vertex->drawBaseVertexSgpr == -1 && old.request.context.vertex->drawBaseInstanceSgpr == -1);
+    Require(old.request.graphics && old.request.graphics->emulateBarycentrics);
+
+    auto truncated = DecodeBase64(encoded);
+    truncated.resize(truncated.size() - 2u);
+    bool rejected = false;
+    try {
+        static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+    }
+    Require(rejected);
+}
+
 int main() {
     VerifySplitState();
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
+    VerifyDrawBaseRegisters();
     VerifyTargetOptions();
     return VerifyVersion56Compatibility();
 }

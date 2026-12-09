@@ -589,14 +589,13 @@ public:
     // of its own (every mutation holds both), so a WAIT_REG_MEM consults it without queueing behind
     // device work. Nothing is done under the table mutex but the lookup (it never takes the GPU mutex).
     static std::optional<LabelHit> LookupLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, LabelRefusal* refusal = nullptr);
-    // The value alone, for callers asking whether any label is pending in a dword (afterStamp 0).
-    static std::optional<std::uint64_t> LookupLabelValue(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp);
     struct OwnLabel {
         std::uint64_t value = 0;
         std::uint64_t mask = 0;
     };
     static OwnLabel UnlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue);
     static bool WideLabelIn(std::uint64_t address, std::size_t bytes);
+    static bool DwordLabelIn(std::uint64_t address, std::size_t bytes);
     static bool LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes);
     // A label a queue worker decoded but has not recorded yet (Driver.cpp DeferredLabels): it
     // enters the table with no batch, and only a lookup made on the noting thread (a WAIT_REG_MEM

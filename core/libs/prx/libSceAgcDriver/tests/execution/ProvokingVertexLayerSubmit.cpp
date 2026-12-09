@@ -65,6 +65,10 @@ alignas(256) constexpr std::array<std::uint32_t, 12> VertexCode{
     0xe0382000, 0x80020005, 0xe030201c, 0x80020405, 0xbf8c3f70, 0xf800020f, 0x03020100, 0xf80000cf, 0x03020100, 0xf80008d4, 0x04040404, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 13> DrawBaseLayerCode{
+    0xe0382000, 0x80020005, 0xe030201c, 0x80020405, 0xbf8c3f70, 0x7e08020c, 0xf800020f, 0x03020100, 0xf80000cf, 0x03020100, 0xf80008d4, 0x04040404, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 4> ConstantPixelCode{
     0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000,
 };
@@ -95,12 +99,14 @@ alignas(256) constexpr std::array<Vertex, 4> OddStripSecondVertexLayer = Vertice
 alignas(256) constexpr std::array<Vertex, 4> OddStripOtherVertexLayers = VerticesFor(StripCorners, {1u, 0u, 1u, 1u});
 alignas(256) constexpr std::array<Vertex, 4> OddStripFourthVertexLayer = VerticesFor(StripCorners, {0u, 0u, 0u, 1u});
 alignas(256) constexpr std::array<Vertex, 4> OddStripFirstThreeLayers = VerticesFor(StripCorners, {1u, 1u, 1u, 0u});
+alignas(256) constexpr std::array DescriptorVertices{VerticesFor(Corners, {0u, 0u, 0u}), VerticesFor(Corners, {1u, 1u, 1u})};
 
 struct RegisteredShader {
     Shader shader;
     ShaderUserData userData;
 };
 RegisteredShader VertexShader{};
+RegisteredShader DrawBaseLayerShader{};
 RegisteredShader ConstantPixelShader{};
 RegisteredShader VertexValuePixelShader{};
 
@@ -186,11 +192,13 @@ struct Case {
     std::uint32_t provoking;
     const char* refusal;
     bool indirect = false;
+    bool drawBaseLayer = false;
+    std::span<const Vertex> descriptorOverride{};
 };
 
 std::vector<std::uint32_t> Frame(const std::uint8_t* surface, const Case& item) {
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(surface);
-    const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
+    const auto vertexAddress = reinterpret_cast<std::uintptr_t>((item.drawBaseLayer ? DrawBaseLayerShader : VertexShader).shader.code);
     const auto pixelAddress = reinterpret_cast<std::uintptr_t>(item.pixel->shader.code);
     std::vector<std::uint32_t> words;
     for (const auto& [offset, value] : ContextBaseline) SetRegister(words, SetContextReg, offset, value);
@@ -218,14 +226,17 @@ std::vector<std::uint32_t> Frame(const std::uint8_t* surface, const Case& item) 
     SetRegister(words, SetShReg, 0x00b, 0u);
     SetRegister(words, SetShReg, 0x0c8, static_cast<std::uint32_t>(vertexAddress >> 8u));
     SetRegister(words, SetShReg, 0x0c9, static_cast<std::uint32_t>(vertexAddress >> 40u));
-    SetRegister(words, SetShReg, 0x08b, 4u << 1u);
+    SetRegister(words, SetShReg, 0x08b, (item.drawBaseLayer ? 5u : 4u) << 1u);
     const auto descriptor = BufferDescriptor(item.vertices.data(), sizeof(Vertex), static_cast<std::uint32_t>(item.vertices.size()));
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
+    if (item.drawBaseLayer) SetRegister(words, SetShReg, 0x090, 0u);
     if (item.indirect) {
-        IndirectRecord = {static_cast<std::uint32_t>(item.vertices.size()), 1u, 0u, 0u};
+        const auto baseWord = item.drawBaseLayer ? 1u : static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(item.descriptorOverride.data()));
+        const auto baseLocation = item.drawBaseLayer ? 0x090u : item.descriptorOverride.empty() ? 0u : 0x08cu;
+        IndirectRecord = {static_cast<std::uint32_t>(item.vertices.size()), 1u, baseWord, 0u};
         const auto record = reinterpret_cast<std::uintptr_t>(IndirectRecord.data());
         words.insert(words.end(), {0xc0000000u | (2u << 16u) | (SetBase << 8u), 1u, static_cast<std::uint32_t>(record), static_cast<std::uint32_t>(static_cast<std::uint64_t>(record) >> 32u)});
-        words.insert(words.end(), {0xc0000000u | (3u << 16u) | (DrawIndirect << 8u), 0u, 0u, 0u, 2u});
+        words.insert(words.end(), {0xc0000000u | (3u << 16u) | (DrawIndirect << 8u), 0u, baseLocation, 0u, 2u});
     } else {
         words.insert(words.end(), {0xc0000000u | (1u << 16u) | (DrawIndexAuto << 8u), static_cast<std::uint32_t>(item.vertices.size()), 2u});
     }
@@ -253,7 +264,7 @@ std::string Describe(const Case& item) {
 }
 
 std::string Run(const Case& item) {
-    const auto expected = item.vertices[item.provoking].layer;
+    const auto expected = item.drawBaseLayer ? 1u : (item.descriptorOverride.empty() ? item.vertices : item.descriptorOverride)[item.provoking].layer;
     const auto what = Describe(item);
     auto* surface = AllocateWatched();
     CheckColorTarget(reinterpret_cast<std::uint64_t>(surface));
@@ -305,6 +316,7 @@ int main() {
             provokingVertexLast = device->ProvokingVertexLast();
         }
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
+        Register(DrawBaseLayerShader, DrawBaseLayerCode.data(), sizeof(DrawBaseLayerCode), 2);
         Register(ConstantPixelShader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
         Register(VertexValuePixelShader, VertexValuePixelCode.data(), sizeof(VertexValuePixelCode), 1);
         constexpr auto GeometryRefusal = "a vertex gl_Layer cannot be forwarded through the emulated-barycentric geometry stage";
@@ -313,6 +325,7 @@ int main() {
         const char* listRoute = patches ? "a triangle list whose pixel shader reads emulated barycentrics (tessellation patches)" : "a triangle list whose pixel shader reads emulated barycentrics (refused by the geometry stage)";
         const char* stripRoute = patches ? "a triangle strip whose odd triangle feeds a pixel shader that reads emulated barycentrics (tessellation patches)" : "a triangle strip whose odd triangle feeds a pixel shader that reads emulated barycentrics (refused by the geometry stage)";
         std::vector<Case> cases;
+        cases.push_back({"a record patches the vertex buffer descriptor", TriangleList, &ConstantPixelShader, false, DescriptorVertices[0], 0u, nullptr, true, false, DescriptorVertices[1]});
         for (const auto* vertices : {&ThirdVertexLayer, &FirstVertexLayer}) {
             for (const bool last : {false, true}) {
                 if (rectLists && (!last || provokingVertexLast)) cases.push_back({"a rect list", RectList, &ConstantPixelShader, last, *vertices, last ? 2u : 0u, nullptr});
@@ -326,6 +339,7 @@ int main() {
                     for (const auto* vertices : {&OddStripFourthVertexLayer, &OddStripFirstThreeLayers}) cases.push_back({stripRoute, TriangleStrip, &VertexValuePixelShader, true, *vertices, 3u, barycentricRefusal, indirect});
                 }
             }
+            if (patches) cases.push_back({"a record supplies the layer before late strip patching", TriangleStrip, &VertexValuePixelShader, false, OddStripSecondVertexLayer, 1u, nullptr, true, true});
             cases.push_back({patches ? "a triangle fan whose pixel shader reads emulated barycentrics (refused by the tessellation patches)" : "a triangle fan whose pixel shader reads emulated barycentrics (refused by the geometry stage)", TriangleFan, &VertexValuePixelShader, false, FirstVertexLayer, 0u, patches ? FanRefusal : GeometryRefusal});
         }
         if (!rectLists) std::puts("rect lists are not checked, the device lacks tessellationShader");

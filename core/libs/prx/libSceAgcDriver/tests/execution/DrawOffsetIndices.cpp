@@ -5,6 +5,7 @@
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include "../WatchedBlock.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -357,7 +358,7 @@ public:
         return userData;
     }
 
-    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false) const {
+    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false, bool lowerDrawBase = false) const {
         ShaderRecompiler::ShaderVertexStageInfo info{};
         info.resourcesNum = 2;
         info.resources[0].fields = {BufferTable[0], BufferTable[1], BufferTable[2], BufferTable[3]};
@@ -367,6 +368,10 @@ public:
         info.fetchAttribReg = 6;
         info.fetchBufferReg = 4;
         info.fetchEmbedded = !runtimeFetch;
+        if (lowerDrawBase) {
+            info.drawBaseVertexSgpr = BaseVertexSgpr;
+            info.drawBaseInstanceSgpr = StartInstanceSgpr;
+        }
         const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{
             {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)},
             {reinterpret_cast<std::uintptr_t>(BufferTable.data()), std::as_bytes(std::span(BufferTable))}
@@ -896,6 +901,22 @@ std::string Run(Fixture& fixture) {
             fixture.Draw(vertex, draw);
             failures += fixture.Check(what + ", drawn in place on the GPU", bufferIndices, indexedRecord[3], indexedRecord[4], false);
             if (code == &NoCarryCode) std::cout << "no-carry indexed indirect GPU readback checked\n";
+        }
+        const auto target = fixture.device->Target();
+        if (target.spirvVersion >= 0x00010300u && std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityDrawParameters)) != target.supportedCapabilities.end()) {
+            const std::string what = "shared draw offsets from a captured in-bounds record with base vertex -3 and start instance 7";
+            constexpr auto negative = static_cast<std::uint32_t>(-3);
+            const AgcDriver::Pm4::DrawArguments record{Vertices, Instances, 0u, negative, 7u};
+            const auto raisedAddress = fixture.GuestIndices(RaisedIndices);
+            const std::array<std::uint32_t, Vertices> raised{RaisedIndices[0], RaisedIndices[1], RaisedIndices[2]};
+            const auto vertex = fixture.Vertex(VertexCode, staleUserData, false, true);
+            AgcDriver::Pm4::DrawParameters draw{raisedAddress, static_cast<std::uint32_t>(RaisedIndices.size()), 2, 0, 0, true, 0, 0};
+            draw.indirect = indexedIndirect;
+            draw.indirect->capturedRecords = std::make_shared<const std::vector<AgcDriver::Pm4::DrawArguments>>(1, record);
+            failures += Classified(fixture, what, vertex, staleUserData, draw, std::nullopt, Rule::InPlace);
+            fixture.Place(negative, raised, 7u);
+            fixture.Draw(vertex, draw);
+            failures += fixture.Check(what, raised, negative, 7u, true);
         }
         {
             const std::string what = "indexed indirect record whose packet names no register for its offsets, user data s16 0x51, s17 0x62";

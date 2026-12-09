@@ -40,6 +40,7 @@
 #include "Optimization/include/Optimization/DeadCodeEliminator.hpp"
 #include "Optimization/include/Optimization/DenormalFlushEliminator.hpp"
 #include "Optimization/include/Optimization/DescriptorBindingBuilder.hpp"
+#include "Optimization/include/Optimization/DrawBaseLowering.hpp"
 #include "Optimization/include/Optimization/HostInterpolationChecker.hpp"
 #include "Optimization/include/Optimization/ImageOverwriteProof.hpp"
 #include "Optimization/include/Optimization/MaskedSelectEliminator.hpp"
@@ -862,6 +863,14 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     constexpr ResourceMaterializer resourceMaterializer;
     const bool nativeSampleOffsets = request.target.nonConstantImageOffsets && std::find(request.target.supportedCapabilities.begin(), request.target.supportedCapabilities.end(), spv::CapabilityImageGatherExtended) != request.target.supportedCapabilities.end();
     resourceMaterializer.ApplyStaticInterface(program, nativeSampleOffsets);
+    if (request.shader.stage == ShaderStage::Vertex && request.context.vertex) {
+        const auto& vertex = *request.context.vertex;
+        if ((vertex.drawBaseVertexSgpr >= 0 || vertex.drawBaseInstanceSgpr >= 0) && request.target.spirvVersion >= 0x00010300u &&
+            !(request.graphics && (request.graphics->mesh || request.graphics->tessellation)) &&
+            std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityDrawParameters)) != request.target.supportedCapabilities.end()) {
+            LowerDrawBaseRegisters(program, vertex.drawBaseVertexSgpr, vertex.drawBaseInstanceSgpr);
+        }
+    }
 
     constexpr ConstantFolder constantFolder;
     if (request.shader.stage == ShaderStage::Vertex && constantFolder.FoldVertexLaneBounds(program, HostSubgroupSize(request), request.target.spirvVersion)) {

@@ -2192,18 +2192,58 @@ void batchStampTests(Recorder& recorder) {
     std::cout << "batch stamps " << (Recorder::BatchStampsEnabled() ? "checked" : "off") << '\n';
 }
 
+void requireDwordLabelsMatchScalar(std::uint64_t address, std::size_t bytes) {
+    const auto before = Recorder::LateCounts().candidates;
+    const bool ranged = Recorder::DwordLabelIn(address, bytes);
+    const auto afterRange = Recorder::LateCounts().candidates;
+    bool scalar = false;
+    for (auto dword = address; dword < address + bytes; dword += 4) {
+        if (Recorder::LookupLabel(dword, 4, 0).has_value()) {
+            scalar = true;
+            break;
+        }
+    }
+    Require(ranged == scalar, "the dword range and scalar label vetoes disagree");
+    Require(afterRange - before == Recorder::LateCounts().candidates - afterRange, "the dword range and scalar lookups differ in late candidates");
+}
+
 void labelTests(Recorder& recorder) {
     const std::array<std::byte, 4> value{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
     Require(!recorder.PendingLabelIn(0x60000, 0x100), "an empty table reports a label");
+    requireDwordLabelsMatchScalar(0x60000, 0x100);
+    const auto tag = AgcDriver::GuestMemory::GpuLockThreadTag();
+    const auto other = tag == 7 ? 8u : 7u;
     // A label this worker queued but has not recorded yet is inside the range for a CPU store decision.
-    Recorder::NoteQueuedLabel(0x60010, value, 1, AgcDriver::GuestMemory::GpuLockThreadTag());
+    Recorder::NoteQueuedLabel(0x60010, value, 1, tag);
     Require(recorder.PendingLabelIn(0x60010, 4) && recorder.PendingLabelIn(0x60000, 0x100) && !recorder.PendingLabelIn(0x60014, 4) && !recorder.PendingLabelIn(0x60000, 0x10), "a queued label is not seen by PendingLabelIn");
+    requireDwordLabelsMatchScalar(0x60000, 0x10);
+    requireDwordLabelsMatchScalar(0x60000, 0x11);
+    requireDwordLabelsMatchScalar(0x60010, 0);
+    AgcDriver::GuestMemory::TagGpuLockThread(other);
+    requireDwordLabelsMatchScalar(0x60000, 0x11);
+    AgcDriver::GuestMemory::TagGpuLockThread(tag);
     Recorder::ForgetQueuedLabels();
     Require(!recorder.PendingLabelIn(0x60000, 0x100), "a forgotten queued label is still pending");
     recorder.NoteLabel(0x60020, value, 2, 0);
     Require(recorder.PendingLabelIn(0x60020, 4) && recorder.PendingLabelIn(0x60000, 0x100) && !recorder.PendingLabelIn(0x60000, 0x20), "a recorded label is not seen by PendingLabelIn");
+    requireDwordLabelsMatchScalar(0x60000, 0x20);
+    requireDwordLabelsMatchScalar(0x60000, 0x21);
+    recorder.NotePendingWrite(0x60020, 4);
+    requireDwordLabelsMatchScalar(0x60020, 1);
+    Recorder::NoteQueuedLabel(0x60020, value, 0, tag);
+    requireDwordLabelsMatchScalar(0x60020, 1);
+    AgcDriver::GuestMemory::TagGpuLockThread(other);
+    requireDwordLabelsMatchScalar(0x60020, 1);
+    AgcDriver::GuestMemory::TagGpuLockThread(tag);
+    Recorder::NoteQueuedLabel(0x60024, value, 3, tag);
+    Recorder::NoteQueuedLabel(0x60028, value, 0, tag);
+    requireDwordLabelsMatchScalar(0x60020, 9);
+    requireDwordLabelsMatchScalar(0x60024, 5);
+    Recorder::ForgetQueuedLabels();
+    requireDwordLabelsMatchScalar(0x60020, 9);
     recorder.Sync();
     Require(!recorder.PendingLabelIn(0x60000, 0x100), "a recorded label outlived its batch");
+    requireDwordLabelsMatchScalar(0x60000, 0x100);
 }
 
 // The late rule (Recorder::NoteLabel): an entry with stamp <= afterStamp is served once its group
@@ -2416,6 +2456,7 @@ void largeLabelTests(Recorder& recorder) {
     Require(recorder.PendingLabels() == 1 && Recorder::LookupLabel(outside, 4, 50).has_value(), "a label larger than the table bound entered dwords or removed one outside its range");
     Require(!Recorder::LookupLabel(small, 4, 50).has_value() && !Recorder::LookupLabel(slot, 8, 0).has_value(), "an older label under a larger one still composes the value");
     Require(Recorder::WideLabelIn(slot, 4) && Recorder::WideLabelIn(slot + clear.size() - 4, 4) && Recorder::WideLabelIn(slot - 0x100, 0x104) && !Recorder::WideLabelIn(slot - 0x100, 0x100) && !Recorder::WideLabelIn(slot + clear.size(), 4), "a large label's range is wrong");
+    requireDwordLabelsMatchScalar(slot, clear.size());
     Require(recorder.PendingLabelIn(slot + 0x20, 0x20) && recorder.PendingWriteOverlaps(slot, clear.size()), "a large label is not pending");
     Require(Recorder::PendingLabelSince().has_value(), "a large label did not start the label flush deadline");
     recorder.NoteLabel(small, one, 102, 0);
@@ -2427,6 +2468,7 @@ void largeLabelTests(Recorder& recorder) {
     Require(recorder.PendingLabels() == 2 + Recorder::LabelTableBytes / 4 && !Recorder::WideLabelIn(wide, limit.size()), "a label at the table bound did not enter every dword");
     const auto bound = Recorder::LookupLabel(wide + Recorder::LabelTableBytes - 8, 8, 0);
     Require(bound.has_value() && bound->value == 0x0303030303030303ull && bound->stamp == 103, "a label at the table bound is not served");
+    requireDwordLabelsMatchScalar(wide + limit.size() - 8, 1);
     recorder.Sync();
     Require(recorder.PendingLabels() == 0 && !Recorder::WideLabelIn(0, ~0ull) && !recorder.PendingLabelIn(slot, clear.size()) && !recorder.PendingWriteOverlaps(slot, clear.size()), "large label tests left entries, ranges or writes behind");
 }

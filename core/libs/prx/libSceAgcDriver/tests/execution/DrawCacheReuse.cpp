@@ -509,7 +509,7 @@ void IndirectPointsKeepTheirPointSize(bool libraries) {
     const auto indirect = points(true);
     const auto directPixels = covered(direct);
     Require(directPixels > 3, mode + ": a direct draw of three 8-pixel points covered " + std::to_string(directPixels) + " pixels, expected more than one per point");
-    Require(indirect == direct, mode + ": a CPU-path indirect draw of the same three 8-pixel points covered " + std::to_string(covered(indirect)) + " pixels, the direct draw " + std::to_string(directPixels));
+    Require(indirect == direct, mode + ": an indirect draw of the same three 8-pixel points covered " + std::to_string(covered(indirect)) + " pixels, the direct draw " + std::to_string(directPixels));
 }
 
 void GraphicsRequestDumps(std::string_view mode) {
@@ -641,6 +641,14 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-indirect") {
+            CpuPathIndirectDrawsAreCachedWhenAsked(libraries);
+            RecordsKeepThePacketsFragmentWord(libraries);
+            RecordWordsReachTheShader(libraries);
+            AgcDriverShutdown_nid_postfix();
+            Require(AgcDriver::Graphics::PipelineLibraryWorkers() == 0, "the driver's shutdown left the pipeline library worker running");
+            return 0;
+        }
         if (std::getenv("APS5_VERIFY_DRAW_ENTRIES") != nullptr) {
             RefreshedStageDataVerifies();
         } else if (argc == 2 && std::string_view(argv[1]) == "--finisher-prepare-switch") {
@@ -666,10 +674,7 @@ int main(int argc, char** argv) {
             UserDataDrawsReuseTheirShape(libraries);
             StageDataHitsRefreshTheirWords(libraries);
             RetainedPixelCacheTransitions();
-            CpuPathIndirectDrawsAreCachedWhenAsked(libraries);
-            RecordsKeepThePacketsFragmentWord(libraries);
             FullVertexPushDataLeavesRoomForTheFragment(libraries);
-            RecordWordsReachTheShader(libraries);
             IndirectPointsKeepTheirPointSize(libraries);
             if (arm == "--finisher-prepare") PlansCameFromTheFinisher("by default", true);
             if (arm == "--no-finisher-prepare") PlansCameFromTheFinisher("with APS5_NO_FINISHER_PREPARE set", false);

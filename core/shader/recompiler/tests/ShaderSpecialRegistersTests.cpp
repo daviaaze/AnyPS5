@@ -1,5 +1,6 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
+#include "Optimization/include/Optimization/DrawBaseLowering.hpp"
 #include "RdnaDecoder/RdnaMemoryOpDecoder.hpp"
 #include "Translation/TranslationContext.hpp"
 #include <array>
@@ -138,10 +139,60 @@ static void CheckValidDestinationsLowerWrites() {
     }
 }
 
+static void CheckDrawBaseLowering() {
+    enum class Mode { Unfolded, SharedFold, AliasedPacket, AliasedFold };
+    for (const auto mode : {Mode::Unfolded, Mode::SharedFold, Mode::AliasedPacket, Mode::AliasedFold}) {
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        program.BlockOrder().push_back(&block);
+        IrBuilder ir(program);
+        ir.SetInsertionPoint(block);
+        auto& userVertex = ir.GetUserData(static_cast<ScalarReg>(16));
+        auto& userInstance = ir.GetUserData(static_cast<ScalarReg>(17));
+        const auto builtin = [&](StageInputKind kind) -> IrValue& {
+            return ir.Emit(IrOpcode::GetBuiltin, IrType::U32, {&ir.Constant(static_cast<std::uint32_t>(kind)), &ir.Constant(0u)});
+        };
+        auto& hostVertex = builtin(StageInputKind::VertexIndex);
+        auto& hostInstance = builtin(StageInputKind::InstanceIndex);
+        auto& info = program.Info();
+        if (mode == Mode::SharedFold) {
+            info.vertexOffsetSgpr = 16;
+            info.vertexOffsetShared = true;
+        } else if (mode == Mode::AliasedFold) {
+            info.instanceOffsetSgpr = 16;
+        }
+        auto& rawVertex = mode == Mode::SharedFold ? ir.ISub(hostVertex, userVertex) : hostVertex;
+        auto& rawInstance = mode == Mode::AliasedFold ? ir.ISub(hostInstance, userVertex) : hostInstance;
+        auto& vertex = ir.IAdd(rawVertex, userVertex);
+        auto& instance = ir.IAdd(rawInstance, userInstance);
+
+        LowerDrawBaseRegisters(program, 16, mode == Mode::AliasedPacket ? 16 : mode == Mode::AliasedFold ? -1 : 17);
+
+        if (mode == Mode::AliasedPacket || mode == Mode::AliasedFold) {
+            Require(vertex.Argument(1) == &userVertex && instance.Argument(1) == &userInstance && info.vertexOffsetSgpr == -1, "aliased draw data must remain available to the CPU-patched variant");
+            if (mode == Mode::AliasedFold) Require(rawInstance.Argument(1) == &userVertex, "vertex lowering must not replace an instance fold's SGPR");
+            continue;
+        }
+        const auto check = [](const IrValue& sum, StageInputKind index, StageInputKind base) {
+            const auto* adjusted = sum.Argument(0);
+            const auto* offset = sum.Argument(1);
+            Require(offset->Opcode() == IrOpcode::GetBuiltin && offset->Argument(0)->ImmediateU32() == static_cast<std::uint32_t>(base), "the scalar consumer needs the matching PM4 draw operand");
+            Require(adjusted->Opcode() == IrOpcode::ISub32 && adjusted->Argument(1) == offset, "the guest index needs the host index minus its base");
+            const auto* host = adjusted->Argument(0);
+            Require(host->Opcode() == IrOpcode::GetBuiltin && host->Argument(0)->ImmediateU32() == static_cast<std::uint32_t>(index), "the subtraction needs the matching host index");
+        };
+        check(vertex, StageInputKind::VertexIndex, StageInputKind::BaseVertex);
+        check(instance, StageInputKind::InstanceIndex, StageInputKind::BaseInstance);
+        Require(info.vertexOffsetSgpr == 16 && !info.vertexOffsetShared && info.instanceOffsetSgpr == 17 && !info.instanceOffsetShared, "lowered operands must be consumable directly from the draw record");
+    }
+}
+
 int main() {
     CheckNullDestinationLoads();
     CheckInvalidDestinationsThrow();
     CheckInvalidBaseOverflow();
     CheckValidDestinationsLowerWrites();
+    CheckDrawBaseLowering();
     return 0;
 }
