@@ -65,6 +65,7 @@ namespace Pad {
 void Initialize();
 bool IsInitialized();
 PadData ReadState(int port = 0);
+void ReadState(int port, PadData& data);
 int Read(PadData* data, int num, int port = 0);
 bool ReadStateToGuest(PadData* data, int port);
 int ReadToGuest(PadData* data, int num, int port);

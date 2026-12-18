@@ -151,6 +151,7 @@ public:
     const Input& Reported() const { return reported; }
 
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
+    bool Empty() const { return path.empty(); }
 
     void Acknowledge(const Delivery& delivery) {
         if (acknowledgement.empty() || delivery.sequence != lastSequence) return;

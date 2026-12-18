@@ -102,12 +102,6 @@ void WriteDefaultData(PadData* data) {
     data->acceleration_y = 1.0f;
 }
 
-PadData SpecialData() {
-    PadData data;
-    WriteDefaultData(&data);
-    return data;
-}
-
 bool SystemRemote(int userId, int type) {
     return userId == PAD_USER_ID_SYSTEM && type == PAD_PORT_TYPE_REMOTE;
 }
@@ -444,7 +438,9 @@ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  const bool remote = RemoteHandle(handle);
  if (!remote && !SpecialHandle(handle)) return Pad::ReadToGuest(data, num, PortOf(handle));
- const PadData localData = remote ? PadData{} : SpecialData();
+ PadData localData;
+ if (remote) std::memset(&localData, 0, sizeof(localData));
+ else WriteDefaultData(&localData);
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
  errno = savedErrno;
@@ -469,7 +465,8 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
  if (!remote && !SpecialHandle(handle)) {
   return Pad::ReadStateToGuest(data, PortOf(handle)) ? PAD_OK : PAD_ERROR_INVALID_ARG;
  }
- localData = remote ? PadData{} : SpecialData();
+ if (remote) std::memset(&localData, 0, sizeof(localData));
+ else WriteDefaultData(&localData);
  const int savedErrno2 = errno;
  if (!GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData))) {
   errno = savedErrno2;
@@ -774,15 +771,17 @@ int APS5_VABI scePadGetDataInternal(std::uint8_t port, PadData* data) {
 
     PadData localData;
     try {
-        localData = Pad::ReadState(port);
+        Pad::ReadState(port, localData);
     } catch (const std::invalid_argument&) {
-        const PadData empty{};
+        PadData empty;
+        std::memset(&empty, 0, sizeof(empty));
         const int copyErrno = errno;
         GuestCopyOut_nid_no_patch(data, &empty, sizeof(empty));
         errno = copyErrno;
         return PAD_ERROR_INVALID_ARG;
     } catch (const std::exception&) {
-        const PadData empty{};
+        PadData empty;
+        std::memset(&empty, 0, sizeof(empty));
         const int copyErrno = errno;
         GuestCopyOut_nid_no_patch(data, &empty, sizeof(empty));
         errno = copyErrno;
