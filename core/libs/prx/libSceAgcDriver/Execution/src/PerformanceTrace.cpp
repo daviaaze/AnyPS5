@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
@@ -457,6 +458,7 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
     summary.firstPresent = state.intervalFirstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.intervalGpuBusy;
     summary.interval = std::make_pair(seconds(state.intervalPresents.front() - state.first), seconds(now - state.first));
+    summary.traceMsOrigin = DriverDetail::TraceMsAt(state.intervalPresents.front());
     summary.processCpu = elapsedCpu(process, state.intervalProcessCpu);
     state.intervalCpuBase = cpu;
     state.intervalProcessCpu = process;
@@ -483,6 +485,7 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
 
 void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
     auto now = Clock::now();
+    static_cast<void>(DriverDetail::TraceMsAt(now));
     BindThread("presenter");
     auto& state = session();
     std::lock_guard lock(state.mutex);
@@ -611,6 +614,7 @@ void PerformanceTrace::FinishWindow(std::uint32_t width, std::uint32_t height, c
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.gpuBusyAtOpen;
     summary.processCpu = elapsedCpu(processCpuNow, state.windowProcessCpu);
     summary.trace = "aps5-trace-" + summary.commit + "-" + std::to_string(process) + ".json.gz";
+    summary.traceMsOrigin = DriverDetail::TraceMsAt(state.presents.front());
     const bool closed = state.window->Closed();
     if (state.requested) summary.diagnostic = TraceDiagnosticCapture{state.requested->clock, closed, gpuTrackAvailable};
     const auto lastPresent = state.firstPresent + state.presents.size() - 1;

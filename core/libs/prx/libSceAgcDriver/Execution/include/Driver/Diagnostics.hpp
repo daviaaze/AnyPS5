@@ -15,6 +15,8 @@
 
 namespace AgcDriver::DriverDetail {
 
+double TraceMsAt(std::chrono::steady_clock::time_point at);
+
 double TraceMs();
 
 bool SkippedShader(std::uint64_t address);

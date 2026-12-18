@@ -485,6 +485,7 @@ struct TraceSummary {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::string window;
+    std::optional<double> traceMsOrigin;
     std::uint64_t firstPresent = 0;
     double gpuBusyMs = 0;
     std::uint64_t ownedDrawUnbound = 0;
@@ -879,6 +880,7 @@ public:
         AppendMachine(output, summary);
         output += ",\"resolution\":";
         AppendString(output, std::to_string(summary.width) + "x" + std::to_string(summary.height));
+        if (summary.traceMsOrigin) output += ",\"trace_ms_origin\":" + number(*summary.traceMsOrigin);
         output += ",\"window\":{\"spec\":";
         AppendString(output, summary.window);
         output += ",\"first_present\":" + std::to_string(summary.firstPresent);

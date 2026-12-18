@@ -542,6 +542,10 @@ void SummaryFields() {
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000,\"Driver.Packet.draw\":5.000,\"Driver.Present\":3.000,\"Driver.Present.inflight_wait\":2.000,\"Driver.Completion\":1.000},"
         "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
     Check(line == expected, "summary line changed");
+    auto aligned = summary;
+    aligned.traceMsOrigin = 12.345;
+    Check(TraceFormat::Summary(aligned, threads, presents).find("\"resolution\":\"1920x1080\",\"trace_ms_origin\":12.345,\"window\"") != std::string::npos,
+          "the summary did not expose the submission clock origin");
     auto unboundSummary = summary;
     unboundSummary.ownedDrawUnbound = 3;
     const auto unboundLine = TraceFormat::Summary(unboundSummary, threads, presents);

@@ -22,9 +22,13 @@
 
 namespace AgcDriver::DriverDetail {
 
+double TraceMsAt(std::chrono::steady_clock::time_point at) {
+    static const auto origin = at;
+    return std::chrono::duration<double, std::milli>(at - origin).count();
+}
+
 double TraceMs() {
-    static const auto origin = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - origin).count();
+    return TraceMsAt(std::chrono::steady_clock::now());
 }
 
 namespace {
