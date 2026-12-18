@@ -582,11 +582,24 @@ void Driver::execute(Submission& submission) {
             finishDispatchPacket(opcode == 0x16);
         } else if (opcode == 0x3c || opcode == 0x93) {
             static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
-            const auto waitStart = traceGpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            static const bool profileWaits = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+            const bool traceWait = traceGpu || profileWaits;
+            const auto waitStart = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             timed(&WorkerProfile::waitMs, [&] { waitMemory(packet, submission.queue, recent, submission.received, submission.heldAtSubmit.contains(cursor), false, std::span<const std::uint32_t>(submission.commands).subspan(cursor + packet.size())); });
             noteLabelPass(packet, submission.queue);
             gateOpened() = true;
-            if (traceGpu && std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(200)) {
+            const double waitMs = traceWait ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count() : 0.0;
+            if (waitMs > 200.0) {
+                const bool wide = opcode == 0x93;
+                const std::uint64_t address = packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u);
+                const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
+                const std::uint64_t mask = wide ? packet[6] | (static_cast<std::uint64_t>(packet[7]) << 32u) : packet[5];
+                std::fprintf(stderr, "[gpu] wait_complete trace_ms=%.3f queue=0x%x serial=%llu dword=%zu address=0x%llx function=%u ref=0x%llx mask=0x%llx duration_ms=%.3f held_at_submit=%d satisfied=%d\n",
+                             TraceMs(), submission.queue, static_cast<unsigned long long>(submission.serial), cursor, static_cast<unsigned long long>(address), packet[1] & 7u,
+                             static_cast<unsigned long long>(reference), static_cast<unsigned long long>(mask), waitMs,
+                             submission.heldAtSubmit.contains(cursor) ? 1 : 0, Pm4::WaitSatisfiedUnchecked(packet) ? 1 : 0);
+            }
+            if (traceGpu && waitMs > 200.0) {
 
                 for (std::size_t next = cursor + count, shown = 0; next < submission.commands.size() && shown < 48; ++shown) {
                     const auto nextHeader = submission.commands[next];
