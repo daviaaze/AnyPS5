@@ -41,6 +41,7 @@ std::uint64_t PerformanceTrace::gpuLost = 0;
 void PerformanceTrace::GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch) {
     if (!buffering.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(gpuMutex);
+    if (!buffering.load(std::memory_order_relaxed) && TraceWindow::RequestConfigured()) return;
     if (gpuRanges.size() >= gpuCapacity) {
         ++gpuLost;
         return;
@@ -132,6 +133,13 @@ std::optional<Clock::duration> elapsedCpu(std::optional<Clock::duration> now, st
     return *now - *base;
 }
 
+struct RequestCapture {
+    TraceClockAnchor clock;
+    TraceThread* presenter;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
 struct Session {
     std::mutex mutex;
     std::vector<std::unique_ptr<TraceThread>> threads;
@@ -139,6 +147,8 @@ struct Session {
     bool started = false;
     std::optional<TraceWindow> window;
     bool windowOpen = false;
+    std::optional<RequestCapture> requested;
+    bool requestStopped = false;
     std::vector<std::vector<TraceThread::Total>> windowBase;
     std::vector<std::optional<Clock::duration>> windowCpuBase;
     std::optional<Clock::duration> windowProcessCpu;
@@ -343,9 +353,10 @@ void PerformanceTrace::BindThread(const char* name, std::size_t capacity) {
         localName = name;
         return;
     }
-    const bool windowed = std::getenv("APS5_TRACE_FRAMES") != nullptr || std::getenv("APS5_TRACE_SECONDS") != nullptr;
+    const bool requested = TraceWindow::RequestConfigured();
+    const bool windowed = requested || std::getenv("APS5_TRACE_FRAMES") != nullptr || std::getenv("APS5_TRACE_SECONDS") != nullptr;
     if (windowed && capacity == TraceThread::DefaultCapacity) capacity = TraceThread::ParseCapacity(std::getenv("APS5_TRACE_EVENTS"));
-    auto bound = std::make_unique<TraceThread>(name, presentCount, windowed ? capacity : 0, buffering);
+    auto bound = std::make_unique<TraceThread>(name, presentCount, windowed ? capacity : 0, buffering, requested);
     auto clock = ThreadCpu::Current();
     auto& state = session();
     std::lock_guard lock(state.mutex);
@@ -471,10 +482,11 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
 }
 
 void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
-    const auto now = Clock::now();
+    auto now = Clock::now();
     BindThread("presenter");
     auto& state = session();
     std::lock_guard lock(state.mutex);
+    if (state.requestStopped) return;
     if (!state.started) {
         state.window = TraceWindow::FromEnvironment();
         state.interval = TraceInterval::Parse(std::getenv("APS5_TRACE_SUMMARY_EVERY"));
@@ -483,7 +495,12 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.started = true;
     }
     const auto present = state.present++;
+    if (state.window && state.window->IsRequested() && !state.window->Closed()) {
+        state.window->PollRequest();
+        now = Clock::now();
+    }
     const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
+    if (state.requested && edge == TraceWindow::Edge::Close) buffering.store(false, std::memory_order_relaxed);
     if (state.interval) {
         if (!state.intervalOpen) {
             OpenInterval(now, present, AllocationTotals());
@@ -505,6 +522,9 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.windowSubmitWaits = SubmitWaits();
         state.firstPresent = present;
         state.gpuBusyAtOpen = VulkanDevice::PresentCounts().gpuBusyMs;
+#if defined(__linux__)
+        if (state.window->IsRequested()) state.requested = RequestCapture{TraceClockAnchor::Sample(now), local, width, height};
+#endif
         TraceClockSample clock;
         if (device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) state.gpuClock = clock;
         {
@@ -528,10 +548,18 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         recording.store(true, std::memory_order_relaxed);
         return;
     }
+    if (state.requested) {
+        state.requested->width = width;
+        state.requested->height = height;
+    }
     state.presents.push_back(now);
     state.presentMarks.push_back(Graphics::Recorder::PresentBatchMark());
     presentCount.fetch_add(1, std::memory_order_relaxed);
-    if (edge != TraceWindow::Edge::Close) return;
+    if (edge == TraceWindow::Edge::Close) FinishWindow(width, height, device);
+}
+
+void PerformanceTrace::FinishWindow(std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
+    auto& state = session();
     state.windowOpen = false;
 #ifdef _WIN32
     const auto windowSubmitWaits = SubmitWaits();
@@ -547,18 +575,29 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     state.windowBase.resize(state.threads.size());
     const auto cpu = cpuOf(state.threadCpu);
     const auto processCpuNow = processCpu();
+    const auto* presenterThread = state.requested ? state.requested->presenter : local;
     for (std::size_t index = 0; index < state.threads.size(); ++index) {
-        if (state.threads[index].get() == local) presenter = index;
+        if (state.threads[index].get() == presenterThread) presenter = index;
         snapshots.push_back(state.threads[index]->Collect());
         snapshots.back().totals = TraceFormat::Since(snapshots.back().totals, state.windowBase[index]);
         snapshots.back().cpu = threadCpuSince(state.threadCpu, cpu, state.windowCpuBase, index);
     }
     std::vector<TraceThread::Slice> gpuSlices;
     TraceClockSample clock;
-    if (state.gpuClock && device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)) {
+    const bool calibrated = state.gpuClock && device != nullptr && device->CalibrateClock(clock.gpuNs, clock.cpu)
+        && (!state.requested || (clock.gpuNs > state.gpuClock->gpuNs && clock.cpu > state.gpuClock->cpu));
+    bool gpuTrackAvailable = false;
+    if (calibrated || state.requested) {
         std::lock_guard gpu(gpuMutex);
-        gpuSlices = TraceFormat::GpuSlices(gpuRanges, *state.gpuClock, clock, state.presents.front());
-        snapshots.push_back({"gpu", gpuSlices, {}, gpuLost != 0, gpuLost});
+        if (calibrated) {
+            gpuSlices = TraceFormat::GpuSlices(gpuRanges, *state.gpuClock, clock, state.presents.front());
+            if (state.requested) {
+                gpuTrackAvailable = std::any_of(gpuSlices.begin(), gpuSlices.end(), [&](const auto& slice) {
+                    return slice.begin < state.presents.back();
+                });
+            }
+        }
+        if (calibrated || gpuLost != 0) snapshots.push_back({"gpu", gpuSlices, {}, gpuLost != 0, gpuLost});
     }
     const auto process = processId();
     auto summary = identity(width, height, device);
@@ -572,25 +611,29 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.gpuBusyAtOpen;
     summary.processCpu = elapsedCpu(processCpuNow, state.windowProcessCpu);
     summary.trace = "aps5-trace-" + summary.commit + "-" + std::to_string(process) + ".json.gz";
+    const bool closed = state.window->Closed();
+    if (state.requested) summary.diagnostic = TraceDiagnosticCapture{state.requested->clock, closed, gpuTrackAvailable};
+    const auto lastPresent = state.firstPresent + state.presents.size() - 1;
     auto capture = std::make_shared<TraceCapture>();
     capture->summary = std::move(summary);
-    capture->presents = state.presents;
     capture->firstBatches.assign(state.presentMarks.size(), 0);
     for (std::size_t index = 0; index + 1 < state.presentMarks.size(); ++index) {
         if (state.presentMarks[index + 1].first == state.presentMarks[index].first + 1) capture->firstBatches[index] = state.presentMarks[index + 1].second;
     }
+    capture->presents = std::move(state.presents);
     capture->process = process;
     capture->presenter = presenter;
     for (auto& snapshot : snapshots) capture->Add(std::move(snapshot));
     const auto name = capture->summary.trace;
     auto& output = writer();
     output = std::make_unique<ProfileOutput>([directory = traceDirectory(), name, capture = std::move(capture)](std::string_view) mutable {
-        auto closed = std::move(capture);
+        const auto snapshot = std::move(capture);
         try {
-            const auto events = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent, closed->firstBatches);
-            const auto line = TraceFormat::Summary(closed->summary, closed->threads, closed->presents);
+            const auto events = TraceFormat::Events(*snapshot);
+            const auto line = TraceFormat::Summary(snapshot->summary, snapshot->threads, snapshot->presents);
             std::filesystem::create_directories(directory);
-            TraceFile::WriteGzip(directory / name, events);
+            if (snapshot->summary.diagnostic) TraceFile::ReplaceGzip(directory / name, events);
+            else TraceFile::WriteGzip(directory / name, events);
             TraceFile::AppendLine(directory / "aps5-summary.jsonl", line);
             std::fprintf(stderr, "[trace] wrote %s and its line in aps5-summary.jsonl\n", name.c_str());
             std::fflush(stderr);
@@ -600,11 +643,19 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
             throw;
         }
     });
-    ProfilePrint_nid_no_patch("[trace] closed at present %llu, formatting %s off-thread\n", static_cast<unsigned long long>(present), name.c_str());
-    if (!output->Write(name)) throw std::runtime_error("trace output rejected the closed capture");
+    ProfilePrint_nid_no_patch("[trace] %s at present %llu, formatting %s off-thread\n", closed ? "closed" : "stopped early", static_cast<unsigned long long>(lastPresent), name.c_str());
+    if (!output->Write(name)) throw std::runtime_error(closed ? "trace output rejected the closed capture" : "trace output rejected the partial capture");
 }
 
 void PerformanceTrace::StopOutput() {
+    if (TraceWindow::RequestConfigured()) {
+        auto& state = session();
+        std::lock_guard lock(state.mutex);
+        state.requestStopped = true;
+        if (state.windowOpen && state.requested) FinishWindow(state.requested->width, state.requested->height, nullptr);
+        state.window.reset();
+        recording.store(false, std::memory_order_relaxed);
+    }
     if (writer()) writer()->Stop();
     if (summaryWriter()) summaryWriter()->Stop();
     if (benchWriter()) benchWriter()->Stop();

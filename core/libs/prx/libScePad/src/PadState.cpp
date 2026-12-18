@@ -6,9 +6,11 @@
 #include "prx/libScePad/include/InputCommandFile.hpp"
 #include "prx/libScePad/include/PadRecording.hpp"
 #include "prx/libc/include/RunReport.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -73,6 +75,7 @@ namespace {
     };
 
     std::mutex stateMutex;
+    std::mutex guestAcknowledgementMutex;
     std::array<PadSlot, PAD_MAX_CONTROLLERS> slots = [] {
         std::array<PadSlot, PAD_MAX_CONTROLLERS> initialSlots{};
         initialSlots[0].connected = true;
@@ -303,15 +306,25 @@ PadData WithdrawnData(std::uint64_t changeTime) {
     return data;
 }
 
-Pad::InputCommandFile& InjectedCommands() {
-    static Pad::InputCommandFile commands([] {
+std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
 #ifdef _WIN32
-        const auto* path = _wgetenv(L"APS5_PAD_INPUT_FILE");
+    static_cast<void>(narrow);
+    const auto* path = _wgetenv(wide);
 #else
-        const auto* path = std::getenv("APS5_PAD_INPUT_FILE");
+    static_cast<void>(wide);
+    const auto* path = std::getenv(narrow);
 #endif
-        return path ? std::filesystem::path(path) : std::filesystem::path{};
-    }());
+    return path ? std::filesystem::path(path) : std::filesystem::path{};
+}
+
+const std::filesystem::path& InputAcknowledgementPath() {
+    static const auto path = EnvironmentPath(L"APS5_PAD_INPUT_ACK_FILE", "APS5_PAD_INPUT_ACK_FILE");
+    return path;
+}
+
+Pad::InputCommandFile& InjectedCommands() {
+    static Pad::InputCommandFile commands(EnvironmentPath(L"APS5_PAD_INPUT_FILE", "APS5_PAD_INPUT_FILE"),
+        InputAcknowledgementPath());
     return commands;
 }
 
@@ -369,9 +382,10 @@ void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
     }
 }
 
-Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = false) {
+Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = false,
+                                         Pad::InputCommandFile::Delivery* delivery = nullptr) {
     static Pad::InputCommandFile::Input lastInjected;
-    auto injected = InjectedCommands().Poll(now);
+    auto injected = InjectedCommands().Poll(now, delivery);
     if (auto* script = Script()) {
         if (titleRead) script->Start(now);
         Pad::InputScript::Report report;
@@ -398,8 +412,8 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
     return injected;
 }
 
-Pad::InputCommandFile::Input InjectedTitleInput(std::uint64_t now) {
-    auto injected = InjectedInput(now, true);
+Pad::InputCommandFile::Input InjectedTitleInput(std::uint64_t now, Pad::InputCommandFile::Delivery* delivery) {
+    auto injected = InjectedInput(now, true, delivery);
     if (slots[0].state.intercepted) injectedHeldThroughCapture |= injected.buttons;
     else injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now);
     injectedHeldAt = now;
@@ -407,18 +421,54 @@ Pad::InputCommandFile::Input InjectedTitleInput(std::uint64_t now) {
     return injected;
 }
 
-std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
-#ifdef _WIN32
-    static_cast<void>(narrow);
-    const auto* path = _wgetenv(wide);
-#else
-    static_cast<void>(wide);
-    const auto* path = std::getenv(narrow);
-#endif
-    return path ? std::filesystem::path(path) : std::filesystem::path{};
-}
+struct InputAcknowledgement {
+    Pad::InputCommandFile::Delivery delivery;
+    bool matched = false;
 
-void ApplyRecording(PadData& data, std::uint64_t now) {
+    void Observe(const PadData& data, const PadInputState& state,
+                 const Pad::InputCommandFile::Input& injected, bool replayed) {
+        using ReceiptState = Pad::InputCommandFile::ReceiptState;
+        if (delivery.state == ReceiptState::None) return;
+        const auto& controls = delivery.controls;
+        const bool release = delivery.state == ReceiptState::Released;
+        if (!release && matched) return;
+        matched = false;
+        if (!data.connected || state.intercepted || replayed) return;
+
+        const std::array<std::uint8_t, 4> sticks{data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y};
+        constexpr std::array<std::uint8_t, 4> neutral{128, 128, 128, 128};
+        if (controls == Pad::InputCommandFile::Input{}) {
+            matched = data.buttons == 0 && sticks == neutral && data.analog_buttons_l2 == 0 &&
+                data.analog_buttons_r2 == 0 && data.touch_data_touch_num == 0;
+        } else if (release) {
+            matched = (data.buttons & controls.buttons) == 0 && (!controls.hasSticks || sticks == neutral) &&
+                (!(controls.buttons & 0x100) || data.analog_buttons_l2 == 0) &&
+                (!(controls.buttons & 0x200) || data.analog_buttons_r2 == 0) &&
+                (!controls.hasTouch || data.touch_data_touch_num == 0);
+        } else {
+            if ((injected.buttons & controls.buttons) != controls.buttons ||
+                (data.buttons & controls.buttons) != controls.buttons ||
+                (controls.hasSticks && sticks != controls.sticks) ||
+                ((controls.buttons & 0x100) && data.analog_buttons_l2 != 255) ||
+                ((controls.buttons & 0x200) && data.analog_buttons_r2 != 255)) return;
+
+            if (controls.hasTouch) {
+                matched = controls.touchActive
+                    ? data.touch_data_touch_num == 1 && data.touch_data_touch0_x == controls.touchX &&
+                        data.touch_data_touch0_y == controls.touchY && data.touch_data_touch0_id == controls.touchId
+                    : data.touch_data_touch_num == 0;
+            } else if (controls.touchLeft || controls.touchRight) {
+                matched = !state.touch[0].active && !state.touch[1].active && (data.buttons & 0x100000) &&
+                    data.touch_data_touch_num == 1 && data.touch_data_touch0_y == kTouchPadHeight / 2 &&
+                    data.touch_data_touch0_x == (controls.touchRight ? kTouchPadWidth * 3 / 4 : kTouchPadWidth / 4);
+            } else {
+                matched = true;
+            }
+        }
+    }
+};
+
+bool ApplyRecording(PadData& data, std::uint64_t now) {
     static std::optional<std::uint64_t> recordedAt;
     static std::optional<std::pair<Pad::RecordingPlayer, std::filesystem::path>> replay;
     if (!replay) {
@@ -441,7 +491,9 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
         }
         writer.emplace(path);
     }
-    if (const auto replayed = player.At(now); replayed && (data.buttons & kInterceptedButton) == 0) {
+    const auto replayed = player.At(now);
+    const bool replaced = replayed && (data.buttons & kInterceptedButton) == 0;
+    if (replaced) {
         data.buttons = replayed->buttons;
         data.left_stick_x = replayed->sticks[0];
         data.left_stick_y = replayed->sticks[1];
@@ -450,16 +502,16 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
         data.analog_buttons_l2 = replayed->triggers[0];
         data.analog_buttons_r2 = replayed->triggers[1];
     }
-    if (recordedAt && now < *recordedAt) return;
+    if (recordedAt && now < *recordedAt) return replaced;
     recordedAt = now;
     const Pad::RecordedState state{data.buttons, {data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y}, {data.analog_buttons_l2, data.analog_buttons_r2}};
     if (writer->Active()) writer->Record(now, state);
     static const bool reported = !writer->Active() && LibcRunReportEnabled_nid_no_patch();
-    if (!reported) return;
+    if (!reported) return replaced;
     static Pad::RecordingClock reportClock;
     static bool headerSent = false;
     const auto sample = reportClock.Next(now, state);
-    if (!sample) return;
+    if (!sample) return replaced;
     std::string text;
     if (!headerSent) {
         text.append(Pad::RecordingHeader);
@@ -468,6 +520,13 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
     }
     text += Pad::FormatRecordedSample(*sample);
     LibcRunReportPadInput_nid_no_patch(text.data(), text.size());
+    return replaced;
+}
+
+void ApplyRecordingAndObserve(PadData& data, std::uint64_t now, const PadInputState& state,
+                              const Pad::InputCommandFile::Input& injected, InputAcknowledgement* acknowledgement) {
+    const bool replayed = ApplyRecording(data, now);
+    if (acknowledgement) acknowledgement->Observe(data, state, injected, replayed);
 }
 
 std::uint64_t LatchExpiry(const PadSlot& slot) {
@@ -480,15 +539,15 @@ PadData BufferedSample(PadSlot& slot, const PadInputState& state, std::uint64_t 
     input.buttons &= ~injectedHeldThroughCapture;
     return BuildData(slot, state, std::max(at, scriptTimestamp), at, input, port);
 }
-}
 
-PadData Pad::ReadState(int port) {
+PadData SampleState(int port, InputAcknowledgement* acknowledgement) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
     if (!initialized) throw std::runtime_error("Pad: read before initialization");
     const std::uint64_t now = sceKernelGetProcessTime();
-    const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
+    const auto injected = port == 0 ? InjectedTitleInput(now, acknowledgement ? &acknowledgement->delivery : nullptr)
+        : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
     const bool withdrawn = WithdrawnPort(port, slot);
     PadData data = withdrawn ? WithdrawnData(slot.timestamp) : BuildData(slot, slot.state, now, now, injected, port);
@@ -505,12 +564,12 @@ PadData Pad::ReadState(int port) {
             auto pending = BufferedSample(slot, slot.state, change.first, change.second, port);
             ApplyRecording(pending, change.first);
         }
-        ApplyRecording(data, now);
+        ApplyRecordingAndObserve(data, now, slot.state, injected, acknowledgement);
     }
     return data;
 }
 
-int Pad::Read(PadData* data, int num, int port) {
+int SampleQueue(PadData* data, int num, int port, InputAcknowledgement* acknowledgement) {
     if (data == nullptr || num <= 0) throw std::invalid_argument("Pad: invalid read buffer");
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
@@ -519,7 +578,8 @@ int Pad::Read(PadData* data, int num, int port) {
     auto& slot = slots[port];
     slot.pressedSinceRead = 0;
     const std::uint64_t now = sceKernelGetProcessTime();
-    const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
+    const auto injected = port == 0 ? InjectedTitleInput(now, acknowledgement ? &acknowledgement->delivery : nullptr)
+        : Pad::InputCommandFile::Input{};
     if (WithdrawnPort(port, slot)) {
         if (port == 0) InjectedCommands().TakeTransitions(now);
         slot.queue.clear();
@@ -533,10 +593,10 @@ int Pad::Read(PadData* data, int num, int port) {
         int count = 0;
         for (std::size_t index = first; index < changes.size(); ++index) {
             data[count] = BufferedSample(slot, slot.state, changes[index].first, changes[index].second, port);
-            ApplyRecording(data[count++], changes[index].first);
+            ApplyRecordingAndObserve(data[count++], changes[index].first, slot.state, changes[index].second, acknowledgement);
         }
         data[count] = BuildData(slot, slot.state, now, now, injected, port);
-        if (port == 0) ApplyRecording(data[count], now);
+        if (port == 0) ApplyRecordingAndObserve(data[count], now, slot.state, injected, acknowledgement);
         return count + 1;
     }
     const auto changes = port == 0 ? InjectedCommands().PendingTransitions(now == std::numeric_limits<std::uint64_t>::max() ? now : now + 1) : std::vector<std::pair<std::uint64_t, Pad::InputCommandFile::Input>>{};
@@ -555,7 +615,7 @@ int Pad::Read(PadData* data, int num, int port) {
         }
         if (port == 0) {
             data[count] = BufferedSample(slot, slot.queueBase, at, current, port);
-            ApplyRecording(data[count], at);
+            ApplyRecordingAndObserve(data[count], at, slot.queueBase, current, acknowledgement);
         } else {
             data[count] = BuildData(slot, slot.queueBase, at, at, current, port);
         }
@@ -563,6 +623,50 @@ int Pad::Read(PadData* data, int num, int port) {
     }
     if (port == 0) InjectedCommands().TakeTransitions(now, taken);
     return count;
+}
+
+template <typename Sample>
+int DeliverToGuest(PadData* data, PadData* staging, int port, Sample sample) {
+    const auto copy = [&](int count, const InputAcknowledgement* acknowledgement) {
+        if (count <= 0) return count;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(data, staging, static_cast<std::size_t>(count) * sizeof(PadData));
+        if (copied && acknowledgement && acknowledgement->matched) {
+            std::lock_guard lock(stateMutex);
+            InjectedCommands().Acknowledge(acknowledgement->delivery);
+        }
+        errno = savedErrno;
+        return copied ? count : PAD_ERROR_INVALID_ARG;
+    };
+    if (port != 0 || InputAcknowledgementPath().empty()) return copy(sample(nullptr), nullptr);
+
+    std::lock_guard serial(guestAcknowledgementMutex);
+    InputAcknowledgement acknowledgement;
+    return copy(sample(&acknowledgement), &acknowledgement);
+}
+}
+
+PadData Pad::ReadState(int port) {
+    return SampleState(port, nullptr);
+}
+
+int Pad::Read(PadData* data, int num, int port) {
+    return SampleQueue(data, num, port, nullptr);
+}
+
+bool Pad::ReadStateToGuest(PadData* data, int port) {
+    PadData staging;
+    return DeliverToGuest(data, &staging, port, [&](InputAcknowledgement* acknowledgement) {
+        staging = SampleState(port, acknowledgement);
+        return 1;
+    }) == 1;
+}
+
+int Pad::ReadToGuest(PadData* data, int num, int port) {
+    std::array<PadData, 64> staging{};
+    return DeliverToGuest(data, staging.data(), port, [&](InputAcknowledgement* acknowledgement) {
+        return SampleQueue(staging.data(), num, port, acknowledgement);
+    });
 }
 
 void Pad::SetVibration(int port, std::uint8_t large, std::uint8_t small) {

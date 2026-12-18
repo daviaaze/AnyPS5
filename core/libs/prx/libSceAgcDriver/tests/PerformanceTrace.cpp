@@ -11,6 +11,10 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -123,18 +127,18 @@ void WindowEnvironment() {
     const auto marker = directory / std::filesystem::path(u8"scene-\u00e9-\u6f22.ready");
 #ifdef _WIN32
     using Text = std::wstring;
-    const std::array names{L"APS5_TRACE_FRAMES", L"APS5_TRACE_SECONDS", L"APS5_TRACE_TRIGGER_FILE"};
+    constexpr std::array names{L"APS5_TRACE_FRAMES", L"APS5_TRACE_SECONDS", L"APS5_TRACE_TRIGGER_FILE"};
     const auto get = [](const auto* name) { return _wgetenv(name); };
     const auto set = [](const auto* name, const wchar_t* value) { return _wputenv_s(name, value != nullptr ? value : L""); };
     const Text frameSpec = L"0:1";
 #else
     using Text = std::string;
-    const std::array names{"APS5_TRACE_FRAMES", "APS5_TRACE_SECONDS", "APS5_TRACE_TRIGGER_FILE"};
+    constexpr std::array names{"APS5_TRACE_FRAMES", "APS5_TRACE_SECONDS", "APS5_TRACE_TRIGGER_FILE", "APS5_TRACE_ON_REQUEST_SECONDS"};
     const auto get = [](const auto* name) { return std::getenv(name); };
     const auto set = [](const auto* name, const char* value) { return value != nullptr ? setenv(name, value, 1) : unsetenv(name); };
     const Text frameSpec = "0:1";
 #endif
-    std::array<std::optional<Text>, 3> saved;
+    std::array<std::optional<Text>, names.size()> saved;
     for (std::size_t index = 0; index < names.size(); ++index)
         if (const auto* value = get(names[index])) saved[index] = value;
     int token = 0;
@@ -142,6 +146,9 @@ void WindowEnvironment() {
         for (std::size_t index = 0; index < names.size(); ++index) set(names[index], saved[index] ? saved[index]->c_str() : nullptr);
     };
     const auto environment = std::unique_ptr<int, decltype(restore)>(&token, restore);
+#if defined(__linux__)
+    Check(set(names[3], nullptr) == 0, "cannot clear the request switch for the file trigger test");
+#endif
     Check(set(names[0], frameSpec.c_str()) == 0 && set(names[1], nullptr) == 0 && set(names[2], marker.c_str()) == 0, "cannot configure the native trace environment");
     Check(TraceWindow::TriggerConfigured(), "the native trigger environment was not detected");
     auto window = TraceWindow::FromEnvironment().value();
@@ -158,6 +165,149 @@ void WindowEnvironment() {
     catch (const std::invalid_argument&) { rejected = true; }
     Check(rejected, "an environment trigger was accepted without a trace window");
 }
+
+#if defined(__linux__)
+void RequestWindow() {
+    struct Variable {
+        const char* name;
+        std::optional<std::string> previous;
+        explicit Variable(const char* name) : name(name) {
+            if (const auto* value = std::getenv(name)) previous = value;
+        }
+        ~Variable() {
+            if (previous) ::setenv(name, previous->c_str(), 1);
+            else ::unsetenv(name);
+        }
+        void Set(const char* value) {
+            Check((value != nullptr ? ::setenv(name, value, 1) : ::unsetenv(name)) == 0, "cannot configure request test environment");
+        }
+    };
+    Variable frames{"APS5_TRACE_FRAMES"}, seconds{"APS5_TRACE_SECONDS"}, file{"APS5_TRACE_TRIGGER_FILE"};
+    Variable duration{"APS5_TRACE_ON_REQUEST_SECONDS"}, start{"APS5_TRACE_START_SEMAPHORE"};
+    frames.Set(nullptr);
+    seconds.Set(nullptr);
+    file.Set(nullptr);
+    duration.Set("1");
+    const auto rejects = [] {
+        try { TraceWindow::FromEnvironment(); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    for (const auto* invalid : {static_cast<const char*>(nullptr), "", "/", "no-slash", "/nested/name"}) {
+        start.Set(invalid);
+        Check(rejects(), "request mode accepted an invalid semaphore name");
+    }
+    const auto name = "/aps5-raw-" + std::to_string(::getpid()) + "-" + std::to_string(Clock::now().time_since_epoch().count());
+    start.Set(name.c_str());
+    bool absentRejected = false;
+    try { TraceWindow::FromEnvironment(); }
+    catch (const std::system_error& error) { absentRejected = error.code() == std::errc::no_such_file_or_directory; }
+    Check(absentRejected, "request mode accepted a missing supervisor semaphore");
+    auto* owner = ::sem_open(name.c_str(), O_CREAT | O_EXCL, 0600, 0);
+    Check(owner != SEM_FAILED, "cannot create request test semaphore");
+    const auto release = [&](sem_t* semaphore) {
+        ::sem_close(semaphore);
+        ::sem_unlink(name.c_str());
+    };
+    const std::unique_ptr<sem_t, decltype(release)> semaphore(owner, release);
+    for (const auto* invalid : {"", "0", "-1", "1:2", "18446744073709551616"}) {
+        duration.Set(invalid);
+        Check(rejects(), "request mode accepted an invalid duration");
+    }
+    duration.Set("1");
+    for (auto* conflict : {&frames, &seconds, &file}) {
+        conflict->Set("0:1");
+        Check(rejects(), "request mode accepted a conflicting window");
+        conflict->Set(nullptr);
+    }
+
+    auto window = TraceWindow::FromEnvironment().value();
+    window.PollRequest();
+    Check(window.Present(41, milliseconds(80000)) == Edge::None, "request window opened before the semaphore was posted");
+    Check(::sem_post(owner) == 0, "could not post the request semaphore");
+    window.PollRequest();
+    Check(window.Present(42, milliseconds(81000)) == Edge::Open, "request did not open at the next present");
+
+    const auto monotonic = [] {
+        timespec time{};
+        Check(::clock_gettime(CLOCK_MONOTONIC, &time) == 0, "cannot read monotonic time in request test");
+        return time.tv_sec * 1'000'000'000LL + time.tv_nsec;
+    };
+    const auto before = monotonic();
+    const auto open = Clock::now();
+    const auto anchor = AgcDriver::TraceClockAnchor::Sample(open);
+    const auto after = monotonic();
+    Check(anchor.uncertaintyNs >= 0 && anchor.originNs + anchor.uncertaintyNs >= before
+          && anchor.originNs - anchor.uncertaintyNs <= after, "request clock did not map the opening to CLOCK_MONOTONIC");
+
+    AgcDriver::TraceCapture capture;
+    capture.process = 7;
+    capture.summary.window = window.Describe();
+    capture.summary.firstPresent = 42;
+    capture.summary.trace = "aps5-trace-test-7.json.gz";
+    capture.presents = {open, open + milliseconds(500)};
+    std::atomic<std::uint64_t> presents{42};
+    std::atomic<bool> buffering{false};
+    TraceThread thread("presenter", presents, 1, buffering, true);
+    thread.Add("before request", nullptr, open - milliseconds(2), open - milliseconds(1));
+    buffering.store(true);
+    thread.Add("request work", nullptr, open - milliseconds(1), open + milliseconds(1100));
+    capture.Add(thread.Collect());
+    Check(window.Present(43, milliseconds(81500)) == Edge::None, "window cut short after the request");
+    capture.summary.diagnostic = AgcDriver::TraceDiagnosticCapture{anchor, window.Closed(), false};
+    const auto partial = TraceFormat::Events(capture);
+    const auto partialSummary = TraceFormat::Summary(capture.summary, capture.threads, capture.presents);
+    Check(partial.find("\"declared_window_closed\":false") != std::string::npos
+          && partialSummary.find("\"trace_window_closed\":false") != std::string::npos,
+          "an interrupted RAW was advertised as closed");
+    Check(partial.find("\"args\":{\"present\":43}") != std::string::npos
+          && partial.find("\"args\":{\"present\":44}") == std::string::npos, "partial RAW invented a closing present");
+
+    Check(window.Present(44, milliseconds(82007)) == Edge::Close, "request duration did not run from the opening present");
+    auto* stillNamed = ::sem_open(name.c_str(), 0);
+    Check(stillNamed != SEM_FAILED, "consuming a request unlinked the supervisor semaphore");
+    ::sem_close(stillNamed);
+    Check(::sem_post(owner) == 0, "could not repeat the request post");
+    window.PollRequest();
+    Check(window.Present(45, milliseconds(90000)) == Edge::None && ::sem_trywait(owner) == 0,
+          "a completed RAW accepted a second semaphore post");
+    capture.presents.push_back(open + milliseconds(1007));
+    capture.summary.diagnostic = AgcDriver::TraceDiagnosticCapture{anchor, window.Closed(), false};
+    const auto complete = TraceFormat::Events(capture);
+    const auto summary = TraceFormat::Summary(capture.summary, capture.threads, capture.presents);
+    Check(complete.find("\"clock\":{\"name\":\"steady_clock\",\"domain\":\"CLOCK_MONOTONIC\",\"origin_ns\":" + std::to_string(anchor.originNs)
+                        + ",\"uncertainty_ns\":" + std::to_string(anchor.uncertaintyNs)) != std::string::npos,
+          "RAW serialization omitted the clock witness");
+    Check(complete.find("\"capture\":{\"mode\":\"rolling_snapshot\",\"declared_window\":\"cpu-enable seconds 1\","
+                        "\"declared_window_closed\":true,\"snapshot_superseded\":0,\"gpu_track_available\":false}") != std::string::npos,
+          "closed RAW did not publish the controller's capture witness");
+    Check(complete.find("\"name\":\"present\",\"ph\":\"i\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"s\":\"g\",\"args\":{\"present\":42}") != std::string::npos
+          && complete.find("\"name\":\"present\",\"ph\":\"i\",\"ts\":1007000.000,\"pid\":7,\"tid\":1,\"s\":\"g\",\"args\":{\"present\":44}") != std::string::npos
+          && summary.find("\"first_present\":42,\"ms\":1007.000},\"presents\":2") != std::string::npos,
+          "RAW did not serialize real boundary presents and the matching interval count");
+    Check(complete.find("\"name\":\"before request\"") == std::string::npos
+          && complete.find("\"name\":\"request work\",\"ph\":\"X\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"dur\":1007000.000") != std::string::npos,
+          "RAW did not limit work to the real present interval");
+    Check(complete.find("\"trace_dropped\":false") != std::string::npos
+          && summary.find("\"trace_window_closed\":true") != std::string::npos
+          && summary.find("\"trace_dropped\":false") != std::string::npos, "clean closure was not paired with the RAW summary");
+
+    thread.Add("overflow", nullptr, open + milliseconds(800), open + milliseconds(900));
+    AgcDriver::TraceCapture lossy;
+    lossy.process = capture.process;
+    lossy.summary = std::move(capture.summary);
+    lossy.presents = std::move(capture.presents);
+    lossy.Add(thread.Collect());
+    lossy.Add({"gpu", {}, {}, true, 2});
+    const auto lost = TraceFormat::Events(lossy);
+    const auto lostSummary = TraceFormat::Summary(lossy.summary, lossy.threads, lossy.presents);
+    Check(lost.find("\"trace_dropped\":true") != std::string::npos
+          && lost.find("\"args\":{\"name\":\"presenter\",\"events_lost\":1}") != std::string::npos
+          && lost.find("\"args\":{\"name\":\"gpu\",\"events_lost\":2}") != std::string::npos
+          && lostSummary.find("\"trace_dropped\":true") != std::string::npos
+          && lostSummary.find("\"trace_window_closed\":true") != std::string::npos, "a closed RAW with overflow was reported as loss-free");
+}
+#endif
 
 void BufferCap() {
     std::atomic<std::uint64_t> presents{1};
@@ -842,7 +992,7 @@ void CaptureOwnsSnapshots() {
         stage.assign("changed stage");
         gpuName.assign("changed gpu");
     }
-    Check(TraceFormat::Events(capture->process, capture->presents.front(), capture->threads, capture->presenter, capture->presents, capture->summary.firstPresent) == expectedEvents, "closed capture borrowed slices or labels, changed ordering or included a late append");
+    Check(TraceFormat::Events(*capture) == expectedEvents, "closed capture borrowed slices or labels, changed ordering or included a late append");
     Check(TraceFormat::Summary(capture->summary, capture->threads, capture->presents) == expectedSummary, "closed capture changed totals or loss cutoff");
 }
 
@@ -859,7 +1009,7 @@ void CaptureWriterDrainAndFailure() {
         AgcDriver::ProfileOutput output([capture = std::move(capture), &calls, &events, &line, fail](std::string_view) mutable {
             auto closed = std::move(capture);
             ++calls;
-            const auto text = TraceFormat::Events(closed->process, closed->presents.front(), closed->threads, closed->presenter, closed->presents, closed->summary.firstPresent);
+            const auto text = TraceFormat::Events(*closed);
             if (fail) throw std::runtime_error("closed capture write failed");
             events = text;
             line = TraceFormat::Summary(closed->summary, closed->threads, closed->presents);
@@ -957,6 +1107,9 @@ int main() {
         WindowRejects();
         WindowTrigger();
         WindowEnvironment();
+#if defined(__linux__)
+        RequestWindow();
+#endif
         BufferCap();
         LostEventsCount();
         TotalsOverflow();

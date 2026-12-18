@@ -442,17 +442,14 @@ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (data == nullptr || num < 1 || num > 64) return PAD_ERROR_INVALID_ARG;
  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- std::array<PadData, 64> localData{};
- int count = 1;
- if (RemoteHandle(handle)) localData[0] = PadData{};
- else if (SpecialHandle(handle)) localData[0] = SpecialData();
- else count = Pad::Read(localData.data(), num, PortOf(handle));
- if (count <= 0) return count;
+ const bool remote = RemoteHandle(handle);
+ if (!remote && !SpecialHandle(handle)) return Pad::ReadToGuest(data, num, PortOf(handle));
+ const PadData localData = remote ? PadData{} : SpecialData();
  const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(data, localData.data(), static_cast<std::size_t>(count) * sizeof(PadData));
+ const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
  errno = savedErrno;
  if (!copied) return PAD_ERROR_INVALID_ARG;
- return count;
+ return 1;
 }
 
 int APS5_VABI scePadReadState(int handle, PadData* data) {
@@ -468,7 +465,11 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
 
- localData = RemoteHandle(handle) ? PadData{} : SpecialHandle(handle) ? SpecialData() : Pad::ReadState(PortOf(handle));
+ const bool remote = RemoteHandle(handle);
+ if (!remote && !SpecialHandle(handle)) {
+  return Pad::ReadStateToGuest(data, PortOf(handle)) ? PAD_OK : PAD_ERROR_INVALID_ARG;
+ }
+ localData = remote ? PadData{} : SpecialData();
  const int savedErrno2 = errno;
  if (!GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData))) {
   errno = savedErrno2;

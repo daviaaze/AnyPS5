@@ -65,11 +65,24 @@ public:
         bool operator==(const Input&) const = default;
     };
 
-    explicit InputCommandFile(const std::filesystem::path& path) : path(path) {
+    enum class ReceiptState { None, Accepted, Released, Failed };
+
+    struct Delivery {
+        std::uint64_t sequence = 0;
+        ReceiptState state = ReceiptState::None;
+        Input controls;
+    };
+
+    explicit InputCommandFile(const std::filesystem::path& path, const std::filesystem::path& acknowledgement = {})
+        : path(path), acknowledgement(acknowledgement) {
         if (!this->path.empty()) lastSequence = read().sequence;
     }
 
-    Input Poll(std::uint64_t now) {
+    Input Poll(std::uint64_t now, Delivery* delivery = nullptr) {
+        if (delivery) {
+            *delivery = {};
+            if (acknowledgement.empty()) delivery = nullptr;
+        }
         if (path.empty()) return {};
         if (now >= nextPoll) {
             nextPoll = now > std::numeric_limits<std::uint64_t>::max() - 100000
@@ -83,10 +96,33 @@ public:
                 events = std::move(command.events);
                 started = now;
                 inherited = replaced;
+                if (!acknowledgement.empty()) {
+                    receiptState = ReceiptState::None;
+                    releaseControls = {};
+                    hasAction = false;
+                    for (const auto& event : events) {
+                        const auto& input = event.input;
+                        hasAction |= HasAction(input);
+                        releaseControls.buttons |= input.buttons;
+                        releaseControls.hasSticks |= input.hasSticks;
+                        releaseControls.hasTouch |= input.hasTouch || input.touchLeft || input.touchRight;
+                        if (!input.hasTouch && (input.touchLeft || input.touchRight)) releaseControls.buttons |= 0x100000;
+                    }
+                }
             }
         }
         if (events.empty() || now < started) return {};
-        return InputAt(now - started);
+        const auto elapsed = now - started;
+        if (delivery && receiptState == ReceiptState::Accepted && elapsed >= events.back().end) {
+            *delivery = {lastSequence, ReceiptState::Released, releaseControls};
+            return {};
+        }
+        const auto* event = EventAt(elapsed);
+        if (event == nullptr) return {};
+        if (delivery && receiptState == ReceiptState::None && (HasAction(event->input) || !hasAction)) {
+            *delivery = {lastSequence, ReceiptState::Accepted, event->input};
+        }
+        return event->input;
     }
 
     std::vector<std::pair<std::uint64_t, Input>> PendingTransitions(std::uint64_t now) const {
@@ -115,6 +151,15 @@ public:
     const Input& Reported() const { return reported; }
 
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
+
+    void Acknowledge(const Delivery& delivery) {
+        if (acknowledgement.empty() || delivery.sequence != lastSequence) return;
+        const bool accepted = delivery.state == ReceiptState::Accepted && receiptState == ReceiptState::None;
+        const bool released = delivery.state == ReceiptState::Released && receiptState == ReceiptState::Accepted;
+        if (!accepted && !released) return;
+        receiptState = PublishAcknowledgement(delivery.sequence, accepted ? "accepted" : "released")
+            ? delivery.state : ReceiptState::Failed;
+    }
 
     std::uint32_t HeldThrough(std::uint64_t since, std::uint64_t now) const {
         if (events.empty() || since < started || now < since) return 0;
@@ -170,12 +215,44 @@ private:
         changes.resize(kept);
     }
 
-    Input InputAt(std::uint64_t elapsed) const {
+    const Event* EventAt(std::uint64_t elapsed) const {
         const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
             [](std::uint64_t time, const Event& event) { return time < event.start; });
-        if (next == events.begin()) return {};
+        if (next == events.begin()) return nullptr;
         const auto& event = *std::prev(next);
-        return elapsed < event.end ? event.input : Input{};
+        return elapsed < event.end ? &event : nullptr;
+    }
+
+    Input InputAt(std::uint64_t elapsed) const {
+        const auto* event = EventAt(elapsed);
+        return event ? event->input : Input{};
+    }
+
+    static bool HasAction(const Input& input) {
+        return input.buttons != 0 || input.touchLeft || input.touchRight || input.hasTouch ||
+            (input.hasSticks && input.sticks != std::array<std::uint8_t, 4>{128, 128, 128, 128});
+    }
+
+    bool PublishAcknowledgement(std::uint64_t sequence, const char* state) const {
+        auto temporary = acknowledgement;
+        temporary += ".tmp";
+#ifdef _WIN32
+        auto* file = ::_wfopen(temporary.c_str(), L"wbx");
+#else
+        auto* file = std::fopen(temporary.c_str(), "wbx");
+#endif
+        if (file != nullptr) {
+            const bool written = std::fprintf(file, "%llu %s\n", static_cast<unsigned long long>(sequence), state) > 0;
+            const bool closed = std::fclose(file) == 0;
+            std::error_code error;
+            if (written && closed) {
+                std::filesystem::rename(temporary, acknowledgement, error);
+                if (!error) return true;
+            }
+            std::filesystem::remove(temporary, error);
+        }
+        std::fputs("Could not publish pad input acknowledgement\n", stderr);
+        return false;
     }
 
     Command read() const {
@@ -336,6 +413,10 @@ private:
     static constexpr std::uint64_t TouchRightBit = 0x400000;
 
     std::filesystem::path path;
+    std::filesystem::path acknowledgement;
+    ReceiptState receiptState = ReceiptState::None;
+    Input releaseControls;
+    bool hasAction = false;
     std::uint64_t lastSequence = 0;
     std::uint64_t nextPoll = 0;
     std::uint64_t started = 0;

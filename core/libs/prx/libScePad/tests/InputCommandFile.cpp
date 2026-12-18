@@ -67,6 +67,8 @@ void CheckReadAllocationFailure(const std::filesystem::path& path) {
 int main() {
     const auto path = std::filesystem::temp_directory_path() /
         ("anyps5-pad-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto ackPath = path;
+    ackPath += ".ack";
     const auto write = [&](const std::string& text) { std::ofstream(path) << text; };
     try {
         write("1 16384 300\n");
@@ -254,6 +256,42 @@ int main() {
             Check(lifted.hasTouch && lifted.touchY == y && lifted.touchId == 127 && !lifted.touchActive);
         }
         {
+            const auto receipt = [&] {
+                std::string line;
+                std::getline(std::ifstream(ackPath), line);
+                return line;
+            };
+            write("1 0 300\n");
+            Pad::InputCommandFile acknowledged(path, ackPath);
+            Pad::InputCommandFile::Delivery delivery;
+
+            write("2 16384 120\n");
+            Check(acknowledged.Buttons(0) == 16384);
+            acknowledged.Poll(120000, &delivery);
+            acknowledged.Acknowledge(delivery);
+            Check(!std::filesystem::exists(ackPath));
+
+            write("APS5_PAD_TIMELINE 1 3 1\n0 800 0 128 0 128 128\n");
+            acknowledged.Poll(240000, &delivery);
+            Check(!std::filesystem::exists(ackPath));
+            acknowledged.Acknowledge(delivery);
+            Check(receipt() == "3 accepted");
+            acknowledged.Poll(1039999, &delivery);
+            acknowledged.Acknowledge(delivery);
+            Check(receipt() == "3 accepted");
+            acknowledged.Poll(1040000, &delivery);
+            acknowledged.Acknowledge(delivery);
+            Check(receipt() == "3 released");
+
+            write("4 0 120\n");
+            acknowledged.Poll(1200000, &delivery);
+            acknowledged.Acknowledge(delivery);
+            Check(receipt() == "4 accepted");
+            acknowledged.Poll(1320000, &delivery);
+            acknowledged.Acknowledge(delivery);
+            Check(receipt() == "4 released");
+        }
+        {
             constexpr std::uint64_t capacity = PadAudioHapticQueue::MaxBlocksPerSource;
             PadAudioHapticQueue queue;
             for (std::uint64_t i = 0; i <= capacity; ++i) {
@@ -269,10 +307,12 @@ int main() {
         CheckReadAllocationFailure(path);
 #endif
         std::filesystem::remove(path);
+        std::filesystem::remove(ackPath);
         std::cout << "Controller timeline runtime cases passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::filesystem::remove(path);
+        std::filesystem::remove(ackPath);
         std::cerr << error.what() << '\n';
         return 1;
     }

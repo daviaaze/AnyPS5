@@ -66,6 +66,8 @@ void Initialize();
 bool IsInitialized();
 PadData ReadState(int port = 0);
 int Read(PadData* data, int num, int port = 0);
+bool ReadStateToGuest(PadData* data, int port);
+int ReadToGuest(PadData* data, int num, int port);
 void SetVibration(int port, std::uint8_t large, std::uint8_t small);
 void SetVibration(std::uint8_t large, std::uint8_t small);
 void SetVibrationMode(int port, int mode);

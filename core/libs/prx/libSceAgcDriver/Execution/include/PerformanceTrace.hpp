@@ -27,6 +27,12 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <cerrno>
+#include <semaphore.h>
+#include <system_error>
+#include <time.h>
+#endif
 
 namespace AgcDriver {
 class TraceThread;
@@ -108,13 +114,42 @@ public:
 #endif
     }
 
+    static bool RequestConfigured() {
+#if defined(__linux__)
+        return std::getenv("APS5_TRACE_ON_REQUEST_SECONDS") != nullptr;
+#else
+        return false;
+#endif
+    }
+
     static std::optional<TraceWindow> FromEnvironment() {
-        auto window = Parse(std::getenv("APS5_TRACE_FRAMES"), std::getenv("APS5_TRACE_SECONDS"));
+        const auto* frames = std::getenv("APS5_TRACE_FRAMES");
+        const auto* seconds = std::getenv("APS5_TRACE_SECONDS");
 #ifdef _WIN32
         const auto* trigger = _wgetenv(L"APS5_TRACE_TRIGGER_FILE");
 #else
         const auto* trigger = std::getenv("APS5_TRACE_TRIGGER_FILE");
 #endif
+#if defined(__linux__)
+        if (const auto* duration = std::getenv("APS5_TRACE_ON_REQUEST_SECONDS")) {
+            if (frames != nullptr || seconds != nullptr || trigger != nullptr)
+                throw std::invalid_argument("APS5_TRACE_ON_REQUEST_SECONDS cannot be combined with fixed or file-triggered trace windows");
+            std::uint64_t length = 0;
+            if (!number(duration, length) || length == 0)
+                throw std::invalid_argument("APS5_TRACE_ON_REQUEST_SECONDS must be an integer above 0");
+            const auto* name = std::getenv("APS5_TRACE_START_SEMAPHORE");
+            if (name == nullptr || name[0] != '/' || name[1] == '\0' || std::string_view(name + 1).find('/') != std::string_view::npos)
+                throw std::invalid_argument("APS5_TRACE_START_SEMAPHORE must be a POSIX semaphore name");
+            TraceWindow window(false, 0, length, nullptr);
+            auto* semaphore = ::sem_open(name, 0);
+            if (semaphore == SEM_FAILED)
+                throw std::system_error(errno, std::generic_category(), "opening APS5_TRACE_START_SEMAPHORE");
+            window.requested = true;
+            window.requestSemaphore.reset(semaphore);
+            return window;
+        }
+#endif
+        auto window = Parse(frames, seconds);
         if (trigger != nullptr) {
             if (trigger[0] == 0 || !window)
                 throw std::invalid_argument("APS5_TRACE_TRIGGER_FILE requires a nonempty path and APS5_TRACE_FRAMES or APS5_TRACE_SECONDS");
@@ -138,9 +173,21 @@ public:
         return TraceWindow(frames != nullptr, start, length, trigger);
     }
 
+    void PollRequest() {
+#if defined(__linux__)
+        if (!requestSemaphore) return;
+        if (::sem_trywait(requestSemaphore.get()) == 0) requestSemaphore.reset();
+        else if (errno != EAGAIN && errno != EINTR)
+            throw std::system_error(errno, std::generic_category(), "consuming APS5_TRACE_START_SEMAPHORE");
+#endif
+    }
+
     Edge Present(std::uint64_t present, Clock::duration elapsed) {
         if (state == State::Closed) return Edge::None;
         if (state == State::Waiting) {
+#if defined(__linux__)
+            if (requestSemaphore) return Edge::None;
+#endif
             if (frames ? present < start : wholeSeconds(elapsed) < start) return Edge::None;
             if (trigger) {
                 if (elapsed < nextTriggerCheck) return Edge::None;
@@ -163,7 +210,11 @@ public:
         return Edge::Close;
     }
 
+    bool IsRequested() const { return requested; }
+    bool Closed() const { return state == State::Closed; }
+
     std::string Describe() const {
+        if (requested) return "cpu-enable seconds " + std::to_string(length);
         return std::string(frames ? "frames " : "seconds ") + std::to_string(start) + ":" + std::to_string(length);
     }
 
@@ -192,6 +243,13 @@ private:
     Clock::duration openedAt{};
     std::optional<std::filesystem::path> trigger;
     Clock::duration nextTriggerCheck{};
+    bool requested = false;
+#if defined(__linux__)
+    struct CloseSemaphore {
+        void operator()(sem_t* semaphore) const { ::sem_close(semaphore); }
+    };
+    std::unique_ptr<sem_t, CloseSemaphore> requestSemaphore;
+#endif
 };
 
 class TraceInterval {
@@ -280,8 +338,10 @@ public:
 
     inline static const std::atomic<bool> AlwaysBuffering{true};
 
-    TraceThread(std::string name, const std::atomic<std::uint64_t>& presents, std::size_t capacity = DefaultCapacity, const std::atomic<bool>& buffering = AlwaysBuffering)
-        : name(std::move(name)), presents(presents), buffering(buffering), slices(std::make_unique<Slice[]>(capacity)), capacity(capacity) {}
+    TraceThread(std::string name, const std::atomic<std::uint64_t>& presents, std::size_t capacity = DefaultCapacity,
+                const std::atomic<bool>& buffering = AlwaysBuffering, bool deferSlices = false)
+        : name(std::move(name)), presents(presents), buffering(buffering),
+          slices(deferSlices ? nullptr : std::make_unique<Slice[]>(capacity)), capacity(capacity) {}
 
     TraceThread(const TraceThread&) = delete;
     TraceThread& operator=(const TraceThread&) = delete;
@@ -307,7 +367,9 @@ public:
     }
 
     Snapshot Collect() const {
-        Snapshot snapshot{name, {slices.get(), used.load(std::memory_order_acquire)}, {}, false};
+        const auto size = used.load(std::memory_order_acquire);
+        Snapshot snapshot{name, {}, {}, false};
+        if (size != 0) snapshot.slices = {slices.get(), size};
         for (const auto& entry : entries) {
             const auto* scope = entry.scope.load(std::memory_order_acquire);
             if (scope == nullptr) continue;
@@ -336,6 +398,7 @@ private:
             lost.store(count + 1, std::memory_order_release);
             return;
         }
+        if (index == 0 && !slices) slices = std::make_unique<Slice[]>(capacity);
         slices[index] = slice;
         used.store(index + 1, std::memory_order_release);
     }
@@ -362,7 +425,7 @@ private:
     const std::string name;
     const std::atomic<std::uint64_t>& presents;
     const std::atomic<bool>& buffering;
-    const std::unique_ptr<Slice[]> slices;
+    std::unique_ptr<Slice[]> slices;
     const std::size_t capacity;
     std::atomic<std::size_t> used{0};
     std::atomic<std::uint64_t> lost{0};
@@ -387,6 +450,31 @@ struct TraceTitle {
     std::string contentVersion;
 };
 
+struct TraceClockAnchor {
+    std::int64_t originNs;
+    std::int64_t uncertaintyNs;
+
+#if defined(__linux__)
+    static TraceClockAnchor Sample(TraceWindow::Clock::time_point origin) {
+        const auto before = TraceWindow::Clock::now();
+        timespec monotonic{};
+        if (::clock_gettime(CLOCK_MONOTONIC, &monotonic) != 0)
+            throw std::system_error(errno, std::generic_category(), "sampling CLOCK_MONOTONIC");
+        const auto after = TraceWindow::Clock::now();
+        const auto midpoint = before + (after - before) / 2;
+        const auto offset = std::chrono::duration_cast<std::chrono::nanoseconds>(midpoint - origin).count();
+        const auto bracket = std::chrono::ceil<std::chrono::nanoseconds>(after - before).count();
+        return {monotonic.tv_sec * 1'000'000'000LL + monotonic.tv_nsec - offset, (bracket + 1) / 2};
+    }
+#endif
+};
+
+struct TraceDiagnosticCapture {
+    TraceClockAnchor clock;
+    bool closed;
+    bool gpuTrackAvailable;
+};
+
 struct TraceSummary {
     std::string commit;
     std::optional<bool> dirty;
@@ -407,6 +495,7 @@ struct TraceSummary {
     std::optional<TraceHost> host;
     std::optional<TraceTitle> title;
     std::optional<std::chrono::steady_clock::duration> processCpu;
+    std::optional<TraceDiagnosticCapture> diagnostic;
 };
 
 struct TraceBenchInterval {
@@ -626,8 +715,38 @@ public:
         return stage == nullptr ? std::string(scope) : std::string(scope) + "." + stage;
     }
 
+    static std::string Events(const TraceCapture& capture) {
+        const auto& summary = capture.summary;
+        return events(capture.process, capture.presents.front(), capture.threads, capture.presenter, capture.presents,
+                      summary.firstPresent, summary.diagnostic ? &summary : nullptr, capture.firstBatches);
+    }
+
     static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent, std::span<const std::uint64_t> firstBatches = {}) {
-        std::string output = "{\"traceEvents\":[\n";
+        return events(process, origin, threads, presenter, presents, firstPresent, nullptr, firstBatches);
+    }
+
+private:
+    static std::string events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads,
+                              std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent,
+                              const TraceSummary* diagnostic, std::span<const std::uint64_t> firstBatches) {
+        std::string output = "{";
+        if (diagnostic != nullptr) {
+            const auto& capture = *diagnostic->diagnostic;
+            output += "\"clock\":{\"name\":\"steady_clock\",\"domain\":\"CLOCK_MONOTONIC\",\"origin_ns\":";
+            output += std::to_string(capture.clock.originNs);
+            output += ",\"uncertainty_ns\":" + std::to_string(capture.clock.uncertaintyNs);
+            output += "},\"capture\":{\"mode\":\"rolling_snapshot\",\"declared_window\":";
+            AppendString(output, diagnostic->window);
+            output += ",\"declared_window_closed\":";
+            output += capture.closed ? "true" : "false";
+            output += ",\"snapshot_superseded\":0,\"gpu_track_available\":";
+            output += capture.gpuTrackAvailable ? "true" : "false";
+            output += "},\"trace_dropped\":";
+            const bool dropped = diagnostic->ownedDrawUnbound != 0 || std::any_of(threads.begin(), threads.end(), [](const auto& thread) { return thread.dropped; });
+            output += dropped ? "true," : "false,";
+        }
+        output += "\"traceEvents\":[\n";
+        const auto end = diagnostic != nullptr ? presents.back() : Clock::time_point{};
         bool first = true;
         const auto event = [&](std::string_view name, const char* phase, Clock::time_point at, std::size_t tid) {
             if (!first) output += ",\n";
@@ -646,28 +765,42 @@ public:
             event("thread_name", "M", origin, tid);
             output += ",\"args\":{\"name\":";
             AppendString(output, thread.name);
+            if (diagnostic != nullptr) output += ",\"events_lost\":" + std::to_string(thread.eventsLost);
             output += "}}";
             std::vector<TraceThread::Slice> slices(thread.slices.begin(), thread.slices.end());
             std::stable_sort(slices.begin(), slices.end(), [](const auto& a, const auto& b) { return a.begin != b.begin ? a.begin < b.begin : a.length > b.length; });
             const auto folded = thread.name + " folded";
             for (const auto& slice : slices) {
                 char text[112];
+                auto begin = slice.begin;
+                auto length = slice.length;
+                if (diagnostic != nullptr) {
+                    if (slice.scope == nullptr) {
+                        if (begin < origin || begin >= end) continue;
+                    } else {
+                        const auto clipped = std::max(begin, origin);
+                        length = std::min(begin + length, end) - clipped;
+                        if (length <= Clock::duration{}) continue;
+                        begin = clipped;
+                    }
+                }
                 if (slice.scope == nullptr) {
-                    event(folded, "C", slice.begin, tid);
-                    std::snprintf(text, sizeof text, ",\"args\":{\"ms\":%.3f}}", milliseconds(slice.length));
+                    event(folded, "C", begin, tid);
+                    std::snprintf(text, sizeof text, ",\"args\":{\"ms\":%.3f}}", milliseconds(length));
                 } else {
-                    event(Name(slice.scope, slice.stage), "X", slice.begin, tid);
-                    if (slice.batch != 0) std::snprintf(text, sizeof text, ",\"dur\":%.3f,\"args\":{\"batch\":%llu}}", microseconds(slice.length), static_cast<unsigned long long>(slice.batch));
-                    else std::snprintf(text, sizeof text, ",\"dur\":%.3f}", microseconds(slice.length));
+                    event(Name(slice.scope, slice.stage), "X", begin, tid);
+                    if (slice.batch != 0) std::snprintf(text, sizeof text, ",\"dur\":%.3f,\"args\":{\"batch\":%llu}}", microseconds(length), static_cast<unsigned long long>(slice.batch));
+                    else std::snprintf(text, sizeof text, ",\"dur\":%.3f}", microseconds(length));
                 }
                 output += text;
             }
-            if (thread.eventsFullAt) {
+            if (thread.eventsFullAt && (diagnostic == nullptr || (*thread.eventsFullAt >= origin && *thread.eventsFullAt <= end))) {
                 event("trace buffer full", "i", *thread.eventsFullAt, tid);
                 output += ",\"s\":\"t\",\"args\":{\"events_lost\":" + std::to_string(thread.eventsLost) + "}}";
             }
         }
-        for (std::size_t index = 0; index + 1 < presents.size(); ++index) {
+        const auto presentMarkers = presents.size() - (diagnostic == nullptr && !presents.empty() ? 1 : 0);
+        for (std::size_t index = 0; index < presentMarkers; ++index) {
             event("present", "i", presents[index], presenter + 1);
             output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index);
             if (index < firstBatches.size() && firstBatches[index] != 0) output += ",\"first_batch\":" + std::to_string(firstBatches[index]);
@@ -681,6 +814,7 @@ public:
         return output;
     }
 
+public:
     static std::vector<TraceThread::Slice> GpuSlices(std::span<const TraceGpuRange> ranges, const TraceClockSample& first, const TraceClockSample& last, Clock::time_point origin) {
         const double gpuSpan = last.gpuNs - first.gpuNs;
         const double scale = gpuSpan > 0 ? std::chrono::duration<double, std::nano>(last.cpu - first.cpu).count() / gpuSpan : 1.0;
@@ -905,6 +1039,10 @@ public:
         }
         output += ",\"trace_dropped\":";
         output += dropped ? "true" : "false";
+        if (summary.diagnostic) {
+            output += ",\"trace_window_closed\":";
+            output += summary.diagnostic->closed ? "true" : "false";
+        }
         if (!droppedList.empty()) {
             std::string droppedThreads;
             for (const auto& entry : droppedList) {
@@ -1043,7 +1181,7 @@ public:
     static constexpr const char* RenderPassScope = "Graphics.RenderPass";
 
     static bool Configured() {
-        static const bool configured = std::getenv("APS5_TRACE_FRAMES") != nullptr || std::getenv("APS5_TRACE_SECONDS") != nullptr || TraceWindow::TriggerConfigured() || std::getenv("APS5_TRACE_SUMMARY_EVERY") != nullptr || std::getenv("APS5_TRACE_BENCH") != nullptr;
+        static const bool configured = std::getenv("APS5_TRACE_FRAMES") != nullptr || std::getenv("APS5_TRACE_SECONDS") != nullptr || TraceWindow::TriggerConfigured() || TraceWindow::RequestConfigured() || std::getenv("APS5_TRACE_SUMMARY_EVERY") != nullptr || std::getenv("APS5_TRACE_BENCH") != nullptr;
         return configured;
     }
 
@@ -1140,6 +1278,7 @@ private:
 
     static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations);
     static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void FinishWindow(std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
