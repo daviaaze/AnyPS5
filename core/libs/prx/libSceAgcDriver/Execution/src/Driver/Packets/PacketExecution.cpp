@@ -387,7 +387,7 @@ void Driver::execute(Submission& submission) {
         if (!predicated) noteLabelIssue(packet, submission.queue);
         if (!predicated && LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
         if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
-            traceLabel(packet, submission.queue);
+            traceLabel(packet, submission, cursor, "queued");
             recent.Record(cursor);
             cursor = nextCursor;
             continue;
@@ -483,7 +483,7 @@ void Driver::execute(Submission& submission) {
 
         bool wroteOnGpu = false, endOfPipeInterrupt = false, interruptDeferred = false, drawPacket = false, sampleDump = false;
         const bool drains = preparePacketMemory(submission, queue, packet, header, opcode, releaseInterrupt(packet, opcode, submission.flips.contains(cursor)), wroteOnGpu, endOfPipeInterrupt, interruptDeferred, drawPacket, sampleDump);
-        traceLabel(packet, submission.queue);
+        traceLabel(packet, submission, cursor, "handled");
         timing.Mark("prepare_memory");
 
         const bool waitPacket = opcode == 0x3c || opcode == 0x93 || header == RenderingWaitPacketHeader;

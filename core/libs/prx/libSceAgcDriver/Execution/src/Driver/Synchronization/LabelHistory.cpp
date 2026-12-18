@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -164,7 +165,8 @@ bool Driver::storedSince(std::span<const std::uint32_t> packet, std::uint64_t ad
     return false;
 }
 
-void Driver::traceLabel(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+void Driver::traceLabel(std::span<const std::uint32_t> packet, const Submission& submission, std::size_t offset, const char* stage) {
+    const auto queue = submission.queue;
     static const std::uint64_t watched = [] {
         const char* value = std::getenv("APS5_TRACE_LABEL");
         return value ? std::strtoull(value, nullptr, 16) : 0ull;
@@ -202,9 +204,10 @@ void Driver::traceLabel(std::span<const std::uint32_t> packet, std::uint32_t que
         entry = {target, length, queue, opcode, order, value, valued};
     }
     if (watched == 0 || target + length + 0x100 < watched || target > watched + 0x100) return;
+    const double traceMs = TraceMs();
     std::fprintf(stderr, "[label] %lld ms queue 0x%x %s 0x%llx:", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), queue, kind, static_cast<unsigned long long>(target));
     for (std::size_t i = 1; i < packet.size() && i < 9; ++i) std::fprintf(stderr, " %08x", packet[i]);
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, " trace_ms=%.3f serial=%llu dword=%zu stage=%s\n", traceMs, static_cast<unsigned long long>(submission.serial), offset, stage);
 }
 
 std::array<WriteRecord, 16384>& Driver::writeHistory() {

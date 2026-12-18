@@ -314,7 +314,7 @@ private:
     void retireLabelTakes(std::uint32_t queue, std::uint64_t received);
     bool findWaitProducer(std::uint64_t address, std::size_t bytes, std::uint64_t& token);
     bool storedSince(std::span<const std::uint32_t> packet, std::uint64_t address, std::size_t bytes, std::uint64_t received, std::uint32_t queue, std::uint32_t* writer = nullptr);
-    static void traceLabel(std::span<const std::uint32_t> packet, std::uint32_t queue);
+    static void traceLabel(std::span<const std::uint32_t> packet, const Submission& submission, std::size_t offset, const char* stage);
     static std::array<WriteRecord, 16384>& writeHistory();
     static AgcDriver::Mutex& writeHistoryMutex();
     static std::size_t& writeCursor();
