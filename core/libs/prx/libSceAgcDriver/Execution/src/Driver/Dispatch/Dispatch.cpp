@@ -795,7 +795,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
             phaseTiming.Phase(PhaseCapture);
             if (dumpShaders) static_cast<void>(dumpRequest(address, request));
-            const auto started = std::chrono::steady_clock::now();
+            const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
 
             timing.Mark("capture_resources");
@@ -823,11 +823,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
-            const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-            static std::atomic<double> totalMs{0};
             if (profile) {
-                const auto total = totalMs.fetch_add(elapsed, std::memory_order_relaxed) + elapsed;
-                if (elapsed > 200) AgcDriver::ProfilePrint_nid_no_patch("[gpu] compute shader 0x%llx recompile took %.0f ms (%zu SPIR-V words, %zu captured regions, total %.1f s)\n", static_cast<unsigned long long>(address), elapsed, compiledResult->spirv.size(), captured.size(), total / 1000);
+                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                static thread_local double threadTotalMs = 0;
+                threadTotalMs += elapsed;
+                if (elapsed > 200) AgcDriver::ProfilePrint_nid_no_patch("[gpu] dispatch_materialize trace_ms=%.3f queue=0x%x serial=%llu dword=%zu shader=0x%llx duration_ms=%.3f cache_hit=%d spirv_words=%zu captured_regions=%zu thread_total_ms=%.3f\n",
+                                                                       TraceMs(), submission.queue, static_cast<unsigned long long>(submission.serial), currentPacketOffset(),
+                                                                       static_cast<unsigned long long>(address), elapsed, compiledResult->cacheHit ? 1 : 0, compiledResult->spirv.size(), captured.size(), threadTotalMs);
             }
             if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult->spirv.size() > limit)
                 throw std::runtime_error(std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")");
