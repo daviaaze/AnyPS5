@@ -38,15 +38,20 @@ private:
         std::uint64_t sequence;
     };
 
+    using PieceMap = std::map<std::uint64_t, Piece>;
+
     std::optional<WrittenBuffer> scan(std::uint64_t begin, std::uint64_t end) const;
     void cover(std::uint64_t begin, std::uint64_t end, std::uint64_t sequence);
+    PieceMap::iterator place(PieceMap::iterator hint, std::uint64_t begin, Piece piece);
+    PieceMap::iterator release(PieceMap::iterator it);
     void evictOldest();
 
     std::size_t capacity;
     std::uint64_t evicted = 0;
     std::deque<WrittenBuffer> entries;
     std::deque<std::uint32_t> live;
-    std::map<std::uint64_t, Piece> pieces;
+    PieceMap pieces;
+    std::vector<PieceMap::node_type> spare;
     std::map<std::uint64_t, std::deque<std::uint64_t>> degenerate;
 };
 

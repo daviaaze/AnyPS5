@@ -18,6 +18,21 @@ void WrittenBufferIndex::Push(WrittenBuffer buffer) {
     while (entries.size() > capacity) evictOldest();
 }
 
+WrittenBufferIndex::PieceMap::iterator WrittenBufferIndex::place(PieceMap::iterator hint, std::uint64_t begin, Piece piece) {
+    if (spare.empty()) return pieces.emplace_hint(hint, begin, piece);
+    auto node = std::move(spare.back());
+    spare.pop_back();
+    node.key() = begin;
+    node.mapped() = piece;
+    return pieces.insert(hint, std::move(node));
+}
+
+WrittenBufferIndex::PieceMap::iterator WrittenBufferIndex::release(PieceMap::iterator it) {
+    const auto next = std::next(it);
+    spare.push_back(pieces.extract(it));
+    return next;
+}
+
 void WrittenBufferIndex::cover(std::uint64_t begin, std::uint64_t end, std::uint64_t sequence) {
     auto it = pieces.lower_bound(begin);
     if (it != pieces.begin()) {
@@ -26,18 +41,18 @@ void WrittenBufferIndex::cover(std::uint64_t begin, std::uint64_t end, std::uint
         if (old.end > begin) {
             before->second.end = begin;
             if (old.end > end) {
-                it = pieces.emplace_hint(it, end, old);
+                it = place(it, end, old);
                 ++live[static_cast<std::size_t>(old.sequence - evicted)];
             }
         }
     }
     while (it != pieces.end() && it->first < end) {
         const auto old = it->second;
-        it = pieces.erase(it);
-        if (old.end > end) it = pieces.emplace_hint(it, end, old);
+        it = release(it);
+        if (old.end > end) it = place(it, end, old);
         else --live[static_cast<std::size_t>(old.sequence - evicted)];
     }
-    pieces.emplace_hint(it, begin, Piece{end, sequence});
+    place(it, begin, Piece{end, sequence});
     ++live[static_cast<std::size_t>(sequence - evicted)];
 }
 
@@ -47,7 +62,7 @@ void WrittenBufferIndex::evictOldest() {
         auto remaining = live.front();
         for (auto it = pieces.lower_bound(oldest.begin); remaining != 0;) {
             if (it->second.sequence == evicted) {
-                it = pieces.erase(it);
+                it = release(it);
                 --remaining;
             } else {
                 ++it;
