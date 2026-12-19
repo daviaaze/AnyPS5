@@ -157,14 +157,14 @@ void StopUnused() {
 
 void StopDrains() {
     const auto configured = RequiredPathVariable();
-    AgcDriver::CaptureTrace::Log("stop-record before");
+    AgcDriver::CaptureTrace::Log("%s", "stop-record before");
     std::vector<std::thread> callers;
     for (unsigned i = 0; i < 4; ++i) callers.emplace_back([] { AgcDriver::CaptureTrace::Stop(); });
     for (auto& caller : callers) caller.join();
     const auto contents = ReadFile(configured);
     Check(contents.find("stop-record before\n") != std::string::npos, "stopping lost a queued record");
     Check(contents.find("capture-trace-summary dropped=0\n") != std::string::npos, "stopping did not write its summary");
-    AgcDriver::CaptureTrace::Log("stop-record after");
+    AgcDriver::CaptureTrace::Log("%s", "stop-record after");
     AgcDriver::CaptureTrace::Stop();
     Check(ReadFile(configured) == contents, "a repeated stop or a late record changed the completed trace");
 }
@@ -293,7 +293,7 @@ void PrefixWrites() {
     AgcDriver::CaptureTrace::Log("upload image=%s", oversized.c_str());
     Check(WaitForRecord(configured, "capture-trace-dropped records=1\n"),
           "selected oversized records must still report loss, while rejected literal formats must not");
-    AgcDriver::CaptureTrace::Log("upload image=recovered");
+    AgcDriver::CaptureTrace::Log("%s", "upload image=recovered");
     Check(WaitForRecord(configured, "upload image=recovered\n"), "filtered tracing did not recover after overflow");
     const auto contents = ReadFile(configured);
     for (const auto* record : {"capture-trace-filter active=1\n", "upload image=2a\n", "image-write image=2a\n", "upload image=dynamic\n"}) {
