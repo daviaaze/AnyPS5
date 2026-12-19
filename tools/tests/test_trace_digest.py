@@ -1012,6 +1012,122 @@ class TraceDigestTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_submission_index_is_joined_to_frame_clock_with_half_open_boundaries(self):
+        index = Path(self.directory.name) / "index.txt"
+        index.write_text(
+            "aps5-submissions 1\nordinal queue type serial time_us dwords kind file held conditional\n"
+            "0 0x0 graphics 1 105000 6 submit submission_000000.bin - -\n"
+            "1 0x20 compute 2 110000 81 submit submission_000001.bin 6 -\n"
+            "2 0x0 graphics 3 129999 10 submit submission_000002.bin - -\n"
+            "3 0x28 compute 4 139999 8 submit submission_000003.bin - -\n",
+            encoding="utf-8",
+        )
+        summary = dict(SUMMARY, trace_ms_origin=100.0)
+        result = trace_digest.digest(trace_digest.load_trace(self.trace), summary, worst=3, top=1,
+                                     submissions=trace_digest.load_submissions(index))
+        by_present = {frame["present"]: frame["accepted_submissions"] for frame in result["slowest_frames"]}
+        self.assertEqual([row["serial"] for row in by_present[600]], [1])
+        self.assertEqual([row["serial"] for row in by_present[601]], [2, 3])
+        self.assertEqual([row["serial"] for row in by_present[602]], [4])
+
+    def test_diagnostics_join_serial_wait_store_and_native_trace_thread(self):
+        index = Path(self.directory.name) / "index.txt"
+        index.write_text(
+            "aps5-submissions 1\nordinal queue type serial time_us dwords kind file held conditional\n"
+            "0 0x0 graphics 1 105000 6 submit submission_000000.bin - -\n"
+            "1 0x20 graphics 2 110000 8 submit submission_000001.bin - -\n"
+            "2 0x0 graphics 3 118000 8 submit submission_000002.bin - -\n"
+            "3 0x20 graphics 4 112000 8 submit submission_000003.bin - -",
+            encoding="utf-8",
+        )
+        log = Path(self.directory.name) / "driver.stderr"
+        log.write_text(
+            "[gpu] dispatch_materialize trace_ms=106.000 queue=0x0 serial=1 dword=20 shader=0x1234 duration_ms=2.000 cache_hit=0 spirv_words=100 captured_regions=3 thread_total_ms=2.000\n"
+            "[label] 1 ms queue 0x20 WAIT_REG_MEM 0x200553640: 00000000 00553640 00000002 000001d9 ffffffff 00000010 trace_ms=110.000 serial=2 dword=4 stage=handled\n"
+            "[label] 3 ms queue 0x20 WAIT_REG_MEM 0x200553640: 00000000 00553640 00000002 000001d9 00000001 ffffffff 00000001 00000010 trace_ms=112.000 serial=4 dword=8 stage=handled\n"
+            "[gpu] wait_complete trace_ms=129.000 queue=0x20 serial=2 dword=4 address=0x200553640 function=3 ref=0x1d9 mask=0xffffffff duration_ms=19.000 held_at_submit=0 satisfied=1\n"
+            "[label] 2 ms queue 0x0 WRITE_DATA 0x200553640: 00000000 00553640 00000002 000001d9 trace_ms=120.000 serial=3 dword=9566 stage=handled\n",
+            encoding="utf-8",
+        )
+        events = EVENTS + [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 3, "args": {"name": "queue worker 0x20"}},
+            complete(1, "Driver.Dispatch.materialize", 4000, 2000),
+            complete(3, "Driver.Packet", 10000, 20000),
+            complete(3, "Driver.Packet.memory_wait", 11000, 19000),
+        ]
+        result = trace_digest.digest(
+            trace_digest.Trace({"traceEvents": events}),
+            dict(SUMMARY, trace_ms_origin=100.0),
+            worst=3,
+            top=1,
+            submissions=trace_digest.load_submissions(index),
+            diagnostics=trace_digest.load_diagnostics(log),
+        )
+        by_present = {frame["present"]: frame for frame in result["slowest_frames"]}
+        dispatch = next(event for event in by_present[600]["driver_events"] if event["event_type"] == "dispatch_materialize")
+        self.assertEqual(dispatch["native_tid"], 1)
+        self.assertEqual(dispatch["accepted_at_ms"], 105.0)
+        self.assertIn("Driver.Dispatch.materialize", [item["name"] for item in dispatch["trace_slices"]])
+        wait = next(event for event in by_present[601]["driver_events"] if event["event_type"] == "wait_complete")
+        self.assertEqual(wait["native_tid"], 3)
+        self.assertEqual(wait["accepted_at_ms"], 110.0)
+        self.assertEqual(wait["matching_store_records"][0]["serial"], 3)
+        wait64 = next(event for event in by_present[601]["driver_events"] if event.get("op") == "WAIT_REG_MEM" and event["serial"] == 4)
+        self.assertEqual(wait64["ref"], 0x1000001D9)
+        self.assertEqual(wait64["mask"], 0x1FFFFFFFF)
+        self.assertIn("Driver.Packet.memory_wait", [item["name"] for item in wait["trace_slices"]])
+        markdown = trace_digest.markdown(result)
+        self.assertIn("wait_complete q=0x20 serial=2 dword=4 tid=3", markdown)
+        self.assertIn("matching_store_records=1", markdown)
+
+
+    def test_submission_join_refuses_missing_clock_origin(self):
+        with self.assertRaisesRegex(ValueError, "trace_ms_origin"):
+            trace_digest.digest(trace_digest.load_trace(self.trace), SUMMARY, submissions=[])
+
+    def test_presentation_gate_checks_boundary_frames_and_threshold(self):
+        trace = trace_digest.Trace(EVENTS)
+        result = trace_digest.check_present_window(trace, SUMMARY, 5, 25, 20)
+        self.assertTrue(result["passed"])
+        self.assertEqual((result["first_present"], result["last_present"]), (600, 602))
+        self.assertEqual(result["max_gap_ms"], 20)
+        self.assertFalse(trace_digest.check_present_window(trace, SUMMARY, 5, 25, 19.999)["passed"])
+
+    def test_presentation_gate_rejects_incomplete_or_untrustworthy_capture(self):
+        trace = trace_digest.Trace(EVENTS)
+        for summary in (None, dict(SUMMARY, trace_dropped=True), {}):
+            with self.subTest(summary=summary), self.assertRaises(ValueError):
+                trace_digest.check_present_window(trace, summary, 0, 30, 33.3)
+        for start, end, limit in ((-1, 30, 33.3), (0, 31, 33.3), (0, 0, 33.3),
+                                  (0, 30, 0), (0, float("nan"), 33.3)):
+            with self.subTest(window=(start, end, limit)), self.assertRaises(ValueError):
+                trace_digest.check_present_window(trace, SUMMARY, start, end, limit)
+        for presents in ([], [(0, 1)], [(0, 1), (10000, 3)],
+                         [(0, 1), (0, 2)], [(0, 1), (float("inf"), 2)]):
+            trace.presents = presents
+            with self.subTest(presents=presents), self.assertRaises(ValueError):
+                trace_digest.check_present_window(trace, SUMMARY, 0, 10, 33.3)
+
+    def test_presentation_gate_cli_rejects_a_single_slow_frame(self):
+        events = [
+            {"name": "present", "ph": "i", "ts": ts, "pid": 7, "tid": 2,
+             "args": {"present": index}}
+            for index, ts in enumerate((0, 10000, 50000, 60000))
+        ]
+        with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
+            json.dump({"traceEvents": events}, handle)
+        summary = dict(SUMMARY, window=dict(SUMMARY["window"], ms=60.0), presents=4)
+        self.trace.with_name("aps5-summary.jsonl").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+        pass_output = io.StringIO()
+        with contextlib.redirect_stdout(pass_output):
+            self.assertEqual(trace_digest.main([str(self.trace), "--check-present-window", "0", "60", "40"]), 0)
+        self.assertTrue(json.loads(pass_output.getvalue())["passed"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = trace_digest.main([str(self.trace), "--check-present-window", "0", "60", "33.3"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output.getvalue())["max_gap_ms"], 40.0)
+
     def test_folded_only_threads_are_reported_in_json_and_markdown(self):
         baseline = {thread["thread"]: thread for thread in self.result()["threads"]}
         for name, total in (("shader compiler", 6.0), ("tid 3", 6.0), ("shader compiler", 0.0)):
@@ -1240,10 +1356,17 @@ class TraceDigestTests(unittest.TestCase):
         slowest = self.result()["slowest_frames"]
         self.assertEqual([frame["present"] for frame in slowest], [601, 600])
         self.assertAlmostEqual(slowest[0]["ms"], 20.0)
-        largest = {(entry["name"], entry["thread"]): entry["ms"] for entry in slowest[0]["slices"]}
-        self.assertAlmostEqual(largest[("Driver.Packet", "queue worker 0x0")], 16.0)
-        self.assertAlmostEqual(largest[("Driver.Present", "presenter")], 16.0)
-        self.assertAlmostEqual(largest[("Driver.Present.inflight_wait", "presenter")], 14.5)
+        largest = {(entry["name"], entry["thread"], entry["depth"]): entry["ms"] for entry in slowest[0]["slices"]}
+        self.assertAlmostEqual(largest[("Driver.Packet", "queue worker 0x0", 0)], 16.0)
+        self.assertAlmostEqual(largest[("Driver.Present", "presenter", 0)], 16.0)
+        self.assertAlmostEqual(largest[("Driver.Present.inflight_wait", "presenter", 1)], 14.5)
+
+    def test_slowest_frame_slices_honour_top(self):
+        events = [complete(1, name, 0, 1000 * (index + 1)) for index, name in enumerate("abc")]
+        events.extend({"name": "present", "ph": "i", "ts": ts, "args": {"present": number}}
+                      for number, ts in enumerate((0, 10000)))
+        slowest = trace_digest.digest(trace_digest.Trace(events), worst=1, top=2)["slowest_frames"]
+        self.assertEqual([entry["name"] for entry in slowest[0]["slices"]], ["c", "b"])
 
     def test_slowest_frames_clip_a_slice_across_nonadjacent_frames(self):
         events = [
@@ -1258,10 +1381,10 @@ class TraceDigestTests(unittest.TestCase):
         slowest = trace_digest.digest(trace_digest.Trace(events), worst=2)["slowest_frames"]
         self.assertEqual([entry["present"] for entry in slowest], [2, 0])
         self.assertEqual(slowest[0]["slices"], [
-            {"name": "crosses", "thread": "tid 1", "ms": 5.0},
-            {"name": "inside", "thread": "tid 1", "ms": 5.0},
+            {"name": "crosses", "thread": "tid 1", "depth": 0, "ms": 5.0},
+            {"name": "inside", "thread": "tid 1", "depth": 1, "ms": 5.0},
         ])
-        self.assertEqual(slowest[1]["slices"], [{"name": "crosses", "thread": "tid 1", "ms": 1.0}])
+        self.assertEqual(slowest[1]["slices"], [{"name": "crosses", "thread": "tid 1", "depth": 0, "ms": 1.0}])
 
     def test_persistent_peaks_merge_a_plateau_into_one_stall(self):
         peaks = trace_digest.persistent_peaks([10, 10, 40, 41, 40, 10, 30, 10, 10, 25, 10])

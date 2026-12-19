@@ -452,7 +452,149 @@ def recorded_span(trace, tid, frames, full_at):
             "top": [{"name": name, "ms_per_frame": us / 1000.0 / count} for name, us in leaders.most_common(2)]}
 
 
-def slowest_frames(trace, frames, worst):
+def load_submissions(path):
+    rows = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines()[2:]:
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) != 10:
+            raise ValueError(f"invalid submission index row: {line}")
+        ordinal, queue, kind, serial, time_us, dwords, submission_kind, filename, held, conditional = fields
+        rows.append({"ordinal": int(ordinal), "queue": queue, "type": kind, "serial": int(serial),
+                     "time_us": int(time_us), "dwords": int(dwords), "kind": submission_kind,
+                     "file": filename, "held": [] if held == "-" else [int(value) for value in held.split(",")],
+                     "conditional": conditional})
+    return rows
+
+
+def load_diagnostics(path):
+    events = []
+    label_pattern = re.compile(
+        r"\[label\].*?queue (?P<queue>0x[0-9a-fA-F]+) (?P<op>\S+) (?P<address>0x[0-9a-fA-F]+):"
+        r"(?P<packet>.*?) trace_ms=(?P<trace_ms>[0-9.]+) serial=(?P<serial>\d+) dword=(?P<dword>\d+) stage=(?P<stage>\w+)"
+    )
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        if "[gpu] dispatch_materialize " in line or "[gpu] wait_complete " in line:
+            prefix, _, suffix = line.partition("] ")
+            fields = dict(re.findall(r"([a-z_]+)=([^\s]+)", suffix))
+            event_type = "dispatch_materialize" if "dispatch_materialize" in prefix + suffix else "wait_complete"
+            event = {"event_type": event_type, "trace_ms": float(fields["trace_ms"]), "queue": fields["queue"],
+                     "serial": int(fields["serial"]), "dword": int(fields["dword"]),
+                     "duration_ms": float(fields["duration_ms"])}
+            for key in ("shader", "address", "ref", "mask"):
+                if key in fields:
+                    event[key] = int(fields[key], 16)
+            for key in ("cache_hit", "spirv_words", "captured_regions", "function", "held_at_submit", "satisfied"):
+                if key in fields:
+                    event[key] = int(fields[key])
+            events.append(event)
+            continue
+        match = label_pattern.search(line)
+        if match is None:
+            continue
+        row = match.groupdict()
+        words = [int(value, 16) for value in re.findall(r"\b[0-9a-fA-F]{8}\b", row["packet"])]
+        event = {"event_type": "label", "op": row["op"], "trace_ms": float(row["trace_ms"]),
+                 "queue": row["queue"], "serial": int(row["serial"]), "dword": int(row["dword"]),
+                 "stage": row["stage"], "address": int(row["address"], 16), "packet_words": words}
+        if row["op"] == "WAIT_REG_MEM" and len(words) >= 5:
+            wide = len(words) >= 8
+            event["ref"] = words[3] | (words[4] << 32 if wide else 0)
+            event["mask"] = words[5] | (words[6] << 32 if wide else 0) if wide else words[4]
+        elif row["op"] == "WRITE_DATA" and len(words) >= 4:
+            event["value"] = words[3]
+        elif row["op"] == "RELEASE_MEM" and len(words) >= 6:
+            event["value"] = words[4] | (words[5] << 32)
+        events.append(event)
+    return events
+
+
+def check_present_window(trace, summary, start_ms, end_ms, max_gap_ms):
+    if (not all(math.isfinite(value) for value in (start_ms, end_ms, max_gap_ms))
+            or start_ms < 0 or end_ms <= start_ms or max_gap_ms <= 0):
+        raise ValueError("presentation window requires finite 0 <= start < end and a positive maximum gap")
+    if not summary or summary.get("trace_dropped") is not False:
+        raise ValueError("presentation verification requires a matching summary with no dropped events")
+    presents = trace.presents
+    if (len(presents) < 2 or any(not math.isfinite(ts) for ts, _ in presents)
+            or any(type(number) is not int for _, number in presents)):
+        raise ValueError("presentation verification requires finite timestamps and integer presentation IDs")
+    if any(right[0] <= left[0] or right[1] != left[1] + 1
+           for left, right in zip(presents, presents[1:])):
+        raise ValueError("presentation timestamps must increase and presentation IDs must be consecutive")
+    timestamps = [ts for ts, _ in presents]
+    first = bisect.bisect_right(timestamps, start_ms * 1000) - 1
+    last = bisect.bisect_left(timestamps, end_ms * 1000)
+    if first < 0 or last >= len(presents):
+        raise ValueError("recorded presentations do not cover both window boundaries")
+    maximum = max((timestamps[index + 1] - timestamps[index]) / 1000
+                  for index in range(first, last))
+    return {"passed": maximum <= max_gap_ms, "start_ms": start_ms, "end_ms": end_ms,
+            "duration_ms": end_ms - start_ms, "max_gap_ms": maximum,
+            "limit_ms": max_gap_ms, "first_present": presents[first][1],
+            "last_present": presents[last][1]}
+
+
+def correlate_frame(trace, summary, frame, begin, end, submissions, diagnostics):
+    if submissions is None and diagnostics is None:
+        return
+    origin = summary["trace_ms_origin"]
+    trace_begin_ms = origin + begin / 1000.0
+    trace_end_ms = origin + end / 1000.0
+    if submissions is not None:
+        accepted = [dict(row, offset_ms=row["time_us"] / 1000.0 - trace_begin_ms)
+                    for row in submissions if trace_begin_ms <= row["time_us"] / 1000.0 < trace_end_ms]
+        frame["accepted_submission_count"] = len(accepted)
+        frame["accepted_submissions"] = accepted[:20]
+    if diagnostics is None:
+        return
+    accepted_by_serial = {(row["queue"], row["serial"]): row["time_us"] / 1000.0 for row in submissions or []}
+    tids_by_queue = {name.removeprefix("queue worker "): tid for tid, name in trace.threads.items()
+                     if name.startswith("queue worker ")}
+    producers = [event for event in diagnostics if event.get("op") in ("WRITE_DATA", "RELEASE_MEM")
+                 and event.get("stage") == "handled" and "value" in event]
+    correlated = []
+    for event in diagnostics:
+        duration = event.get("duration_ms", 0.0)
+        event_begin = event["trace_ms"] - duration
+        if duration:
+            overlaps = event_begin < trace_end_ms and event["trace_ms"] >= trace_begin_ms
+        else:
+            overlaps = trace_begin_ms <= event["trace_ms"] < trace_end_ms
+        if not overlaps:
+            continue
+        row = dict(event)
+        row["native_tid"] = tids_by_queue.get(event["queue"])
+        row["accepted_at_ms"] = accepted_by_serial.get((event["queue"], event["serial"]))
+        row["offset_ms"] = max(event_begin, trace_begin_ms) - trace_begin_ms
+        if event["event_type"] == "wait_complete":
+            row["matching_store_records"] = [
+                {key: store[key] for key in ("trace_ms", "queue", "serial", "dword", "value")}
+                for store in producers
+                if store.get("address") == event.get("address")
+                and event_begin <= store["trace_ms"] <= event["trace_ms"]
+                and (store["value"] & event["mask"]) == (event["ref"] & event["mask"])
+            ]
+        tid = row["native_tid"]
+        event_trace_begin = (event_begin - origin) * 1000.0
+        event_trace_end = (event["trace_ms"] - origin) * 1000.0
+        if duration == 0.0:
+            event_trace_begin = event_trace_end
+        if tid is not None and event["event_type"] != "label":
+            row["trace_slices"] = [
+                {"name": name, "native_tid": tid, "start_ms": ts / 1000.0, "duration_ms": dur / 1000.0}
+                for ts, dur, name, _, _ in trace.slices.get(tid, [])
+                if name in ("Driver.Packet", "Driver.Packet.dispatch", "Driver.Dispatch.materialize",
+                            "Driver.Packet.memory_wait", "Recorder.Submit")
+                and ts < event_trace_end and ts + dur > event_trace_begin
+            ]
+        correlated.append(row)
+    frame["driver_event_count"] = len(correlated)
+    frame["driver_events"] = correlated[:20]
+
+
+def slowest_frames(trace, frames, worst, top=4, summary=None, submissions=None, diagnostics=None):
     ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
     if not ranked:
         return []
@@ -461,7 +603,7 @@ def slowest_frames(trace, frames, worst):
     for tid, slices in trace.slices.items():
         thread = trace.name(tid)
         first = 0
-        for ts, dur, name, _, _ in slices:
+        for ts, dur, name, depth, _ in slices:
             while first < len(chronological) and chronological[first][2] <= ts:
                 first += 1
             if first == len(chronological):
@@ -474,15 +616,21 @@ def slowest_frames(trace, frames, worst):
                     break
                 overlap = min(finish, end) - max(ts, begin)
                 if overlap > 0:
-                    slices_by_frame[index][(name, thread)] += overlap
+                    slices_by_frame[index][(name, thread, depth)] += overlap
                 candidate += 1
-    return [{"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
-             "slices": [{"name": name, "thread": thread, "ms": us / 1000.0}
-                        for (name, thread), us in slices_by_frame[index].most_common(4)]}
-            for index, begin, end, present in ranked]
+    result = []
+    for index, begin, end, present in ranked:
+        frame = {"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
+                 "slices": [{"name": name, "thread": thread, "depth": depth, "ms": us / 1000.0}
+                            for (name, thread, depth), us in slices_by_frame[index].most_common(top)]}
+        correlate_frame(trace, summary, frame, begin, end, submissions, diagnostics)
+        result.append(frame)
+    return result
 
 
-def digest(trace, summary=None, stacks=None, worst=5, top=10):
+def digest(trace, summary=None, stacks=None, worst=5, top=10, submissions=None, diagnostics=None):
+    if (submissions is not None or diagnostics is not None) and (summary is None or "trace_ms_origin" not in summary):
+        raise ValueError("submission and diagnostic logs require trace_ms_origin in the trace summary")
     window_end = None
     if summary:
         window = summary["window"]
@@ -504,7 +652,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         result["event_loss"] = [{"thread": trace.name(tid), "at_ms": ts / 1000.0, "events_lost": lost, **recorded_span(trace, tid, frames, ts)}
                                 for tid, ts, lost in trace.losses]
 
-    result["slowest_frames"] = slowest_frames(trace, frames, worst)
+    result["slowest_frames"] = slowest_frames(trace, frames, worst, top, summary, submissions, diagnostics)
 
     durations = [(end - begin) / 1000.0 for _, begin, end, _ in frames]
     result["persistent_spikes"] = [{"present": frames[index][3], "ms": durations[index], "at_ms": frames[index][1] / 1000.0, "persistence_ms": persistence}
@@ -675,8 +823,37 @@ def markdown(result):
     lines.append("**Slowest frames** (largest slices inside each, inclusive)")
     lines.append("")
     for frame in result["slowest_frames"]:
-        parts = ", ".join(f"{markdown_text(entry['name'])} ({markdown_text(entry['thread'])}) {entry['ms']:.1f}" for entry in frame["slices"])
+        parts = ", ".join(f"{markdown_text(entry['name'])} ({markdown_text(entry['thread'])} depth={entry['depth']}) {entry['ms']:.1f}" for entry in frame["slices"])
         lines.append(f"- present {markdown_text(frame['present'])}: {frame['ms']:.1f} ms at {frame['at_ms']:.0f} ms: {parts}")
+        if "accepted_submissions" in frame:
+            accepted = ", ".join(f"{markdown_text(row['queue'])} serial {row['serial']} at +{row['offset_ms']:.1f} ms"
+                                 for row in frame["accepted_submissions"]) or "none"
+            omitted = frame["accepted_submission_count"] - len(frame["accepted_submissions"])
+            lines.append(f"  accepted submissions (entry time, not execution; {frame['accepted_submission_count']} total): {accepted}"
+                         + (f" (+{omitted} omitted)" if omitted else ""))
+        if "driver_events" in frame:
+            lines.append(f"  slow driver events ({frame['driver_event_count']} total, first 20 shown):")
+            for event in frame["driver_events"]:
+                detail = f"{event['event_type']} q={event['queue']} serial={event['serial']} dword={event['dword']} tid={event['native_tid']}"
+                if "op" in event:
+                    detail += f" op={event['op']}"
+                if "address" in event:
+                    detail += f" address=0x{event['address']:x}"
+                if "ref" in event:
+                    detail += f" ref=0x{event['ref']:x} mask=0x{event['mask']:x}"
+                if "value" in event:
+                    detail += f" value=0x{event['value']:x}"
+                if "duration_ms" in event:
+                    detail += f" duration={event['duration_ms']:.1f}ms"
+                if event.get("accepted_at_ms") is not None:
+                    detail += f" accepted_at={event['accepted_at_ms']:.3f}ms"
+                if event.get("stage") == "handled":
+                    detail += " stage=handled (recorded, not GPU completion)"
+                elif event.get("stage") == "queued":
+                    detail += " stage=queued"
+                if event.get("matching_store_records"):
+                    detail += f" matching_store_records={len(event['matching_store_records'])}"
+                lines.append("    " + detail)
     lines.append("")
     lines.append("**Persistent spikes** (frame time above the fastest frame that separates it from a longer frame; one entry per stall, not per frame)")
     lines.append("")
@@ -1137,6 +1314,11 @@ def main(arguments=None):
                         help="include event tracks with this exact thread name; repeat to select several tracks")
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
+    parser.add_argument("--submissions", help="APS5_DUMP_SUBMITS index.txt; requires trace_ms_origin in the matched summary")
+    parser.add_argument("--diagnostics", help="driver stderr with TraceMs-tagged dispatch, wait and watched-label records")
+    parser.add_argument("--check-present-window", type=float, nargs=3,
+                        metavar=("START_MS", "END_MS", "MAX_GAP_MS"),
+                        help="check every presentation gap covering a trace-relative window; requires a complete matching summary; verify scene identity separately")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
     parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame overruns, exclusive costs, overlap, waits and batch gaps")
     options = parser.parse_args(arguments)
@@ -1154,6 +1336,12 @@ def main(arguments=None):
             parser.error(f"summary file not found: {options.summary}")
     if options.thread and interval_input:
         parser.error("--thread requires an event trace, not interval summaries")
+    for name in ("check_present_window", "submissions", "diagnostics"):
+        if getattr(options, name) and interval_input:
+            parser.error(f"--{name.replace('_', '-')} requires an event trace, not interval summaries")
+    if options.check_present_window and (options.submissions or options.diagnostics or options.budget_ms is not None
+                                         or options.stacks or options.thread):
+        parser.error("--check-present-window cannot be combined with other analysis options")
     if options.stacks and interval_input:
         parser.error("--stacks requires an event trace, not interval summaries")
     if interval_input:
@@ -1176,8 +1364,14 @@ def main(arguments=None):
     summary = load_summary(options.summary, options.trace)
     if options.summary and summary is None:
         parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
+    if options.check_present_window:
+        result = check_present_window(trace, summary, *options.check_present_window)
+        sys.stdout.write(json.dumps(result, indent=1) + "\n")
+        return 0 if result["passed"] else 1
+    submissions = load_submissions(options.submissions) if options.submissions else None
+    diagnostics = load_diagnostics(options.diagnostics) if options.diagnostics else None
     try:
-        result = digest(trace, summary, stacks, options.frames, options.top)
+        result = digest(trace, summary, stacks, options.frames, options.top, submissions, diagnostics)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
