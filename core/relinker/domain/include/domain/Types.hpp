@@ -121,6 +121,7 @@ struct SysVDynamicSection {
     std::optional<ExecutablePreinitArray> PreinitArray;
     std::vector<std::string> NeededLibraries;
     std::set<std::string> ModulesOnExecutable;
+    std::optional<std::vector<VirtualAddress>> TailEntries;
 };
 
 struct CallRegistryEntry {
@@ -133,6 +134,8 @@ struct CallRegistryEntry {
     std::vector<FileByteOffset> CallSites;
     bool CallSitesResolved;
     bool Weak = false;
+    std::string LinuxLookup{};
+    std::string GuestLibcFallback{};
 };
 
 }
