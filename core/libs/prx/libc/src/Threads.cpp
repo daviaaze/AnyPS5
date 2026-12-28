@@ -1060,7 +1060,7 @@ void APS5_VABI _ZNSt3__16thread6detachEv_nid_postfix(Pthread* thread) {
 }
 
 void APS5_VABI _ZNSt3__16threadD1Ev_nid_postfix(Pthread* thread) {
-    if (CheckedLibcxxThread(thread, __func__)) std::terminate();
+    if (CheckedLibcxxThread(thread, __func__)) _ZSt9terminatev_nid_postfix();
 }
 
 [[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_no_patch(int code) {
