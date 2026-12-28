@@ -23,6 +23,7 @@ struct VkDrawCounts {
     std::uint64_t indirect = 0;
     std::uint64_t mesh = 0;
 };
+std::uint64_t CompletionRunBatches();
 VkDrawCounts TakeVkDrawCounts();
 
 struct HostImport;

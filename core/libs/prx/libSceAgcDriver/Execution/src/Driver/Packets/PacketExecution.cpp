@@ -348,15 +348,21 @@ void Driver::execute(Submission& submission) {
             if (queue0) DrawFinisher::Get().Settle();
         }
     } settleFinisher{submission.queue == 0};
+    static const bool runsAllowed = DrawRun::Enabled() && stateFastPath && std::getenv("APS5_DRAW_DRAIN") == nullptr && std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
+    DrawRun::Permit(runsAllowed && pipelined);
+    const DrawRun::SealOnExit sealRunOnExit;
     std::size_t nextSegment = 0;
     auto* const executingPacket = workerPacket();
     for (std::size_t cursor = 0; cursor < submission.commands.size();) {
         if (packetEpoch()) bumpEpoch(&EpochBumps::packets);
         CheckFailure();
         while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) {
-            if (submission.indirectSegments[nextSegment].start == cursor && refreshIndirectSegment(submission, nextSegment)) {
-                recent.commands = submission.commands;
-                continue;
+            if (submission.indirectSegments[nextSegment].start == cursor) {
+                DrawRun::Seal(DrawRunSeal::Packet);
+                if (refreshIndirectSegment(submission, nextSegment)) {
+                    recent.commands = submission.commands;
+                    continue;
+                }
             }
             ++nextSegment;
         }
@@ -370,12 +376,14 @@ void Driver::execute(Submission& submission) {
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
         if (stateFastPath && !predicated && statePacketOpcode(opcode) && (submission.queue == 0 || opcode == 0x76)) {
+            if (DrawRun::Active()) DrawRun::SealStatePacket();
             recent.Record(cursor);
             Pm4::Execute(packet, queue);
             ++stateCount.packets;
             cursor = nextCursor;
             continue;
         }
+        if (DrawRun::Active() && (predicated || header == FlipPacketHeader || header == RenderingWaitPacketHeader || (!Pm4::IndirectDrawOpcode(opcode) && opcode != 0x11) || submission.flips.contains(cursor))) DrawRun::Seal(predicated ? DrawRunSeal::Predication : DrawRunSeal::Packet);
         struct StoreGuard {
             bool set = false;
             ~StoreGuard() {
@@ -771,6 +779,7 @@ void Driver::execute(Submission& submission) {
     }
 
     stateCount.Flush();
+    DrawRun::Seal(DrawRunSeal::End);
     if (auto* const observer = packetObserver.load(std::memory_order_acquire)) observer->EndSubmission(submission.queue, submission.serial);
     if (submission.queue == 0) {
         PerformanceTimer finisherWait("Driver.FinisherDrain");

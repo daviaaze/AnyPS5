@@ -989,6 +989,8 @@ constexpr std::array<const char*, PhaseCount> DrawPhaseNames{"validate", "vertex
 // releases an address-based build's lease, which the CPU must not outrun (see `recorded` in Draw).
 enum SyncReason : std::size_t { SyncNone, SyncNotResident, SyncNoRecorder, SyncDisabled, SyncCopiedWrites, SyncLease, SyncCount };
 constexpr std::array<const char*, SyncCount> SyncReasonNames{"none", "non-resident target", "no recorder", "disabled", "copied writes", "lease"};
+std::atomic<std::uint64_t> completionRunBatches{0};
+
 constexpr std::size_t IndirectPathCount = static_cast<std::size_t>(IndirectDrawPath::Count);
 constexpr std::array<const char*, IndirectPathCount> IndirectDrawPathNames{"gpu-side", "patched SGPR not folded", "fetch offset unknown", "non-vertex path", "GE_INDX_OFFSET", "draw index", "start index", "vertex range too large", "feature gap", "pending image results", "pending label or copied write", "not imported", "disabled", "index range not fully readable", "index limit unknown", "records settled", "triangle strip through barycentric patches", "stencil replay", "quad list", "index limit clamped on CPU"};
 
@@ -5511,7 +5513,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (args != nullptr && args->capturedRecords) {
         indirect.path.reset();
         indirect.records = *args->capturedRecords;
-    } else if (args != nullptr) {
+    } else if (args != nullptr && args->runArguments.empty()) {
         static const bool gpuIndirectDraws = std::getenv("APS5_NO_GPU_INDIRECT_DRAW") == nullptr;
         const auto decide = [&](std::uint64_t address, std::size_t bytes, const HostImport*& import) {
             if (StorageTexture::FlushPending(address, bytes, nullptr, "indirect draw arguments")) {
@@ -5708,6 +5710,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (!repeated && DefersDrawPipelineBuild(context, pipelineState, shaders)) {
             pipeline = ResidentPipelineOrDeferredBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
             if (pipeline == nullptr) {
+                if (args != nullptr && !args->runArguments.empty()) inputs.result = DrawResult::NeedsIndividualRecords;
                 report(" pipeline building in the background");
                 return skipDraw();
             }
@@ -5755,6 +5758,39 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     timer.phase(PhasePipeline);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline created");
     if (VerifyDrawPlan()) requireDrawPlanAfterRecordWork(context, state, draw, shaders, plan, planSource);
+    if (args != nullptr && !args->runArguments.empty()) {
+        const auto individual = [&] {
+            inputs.result = DrawResult::NeedsIndividualRecords;
+            return skipDraw();
+        };
+        static const bool timeEachDraw = std::getenv("APS5_PROFILE_GPU_DRAWS") != nullptr;
+        if (!lean || outcome.waited || (completion && (!resources->ChecksFaults() || copiedWrites || resources->HoldsLease())) ||
+            resources->SpaceReuse() || resources->UsesAddressTable() || !resources->GpuWrites().empty() ||
+            pipeline->SplitsFaces() || pipeline->SplitsSecondChannel() || pipeline->ReordersSamples() ||
+            prepared.anchor || prepared.maskedDepth || inputs.listRestartPrimitive != 0 || !stencilReferences.empty() ||
+            DrawFaultTokens() || timeEachDraw || LeaseWritesMayBePending() ||
+            std::ranges::any_of(targets, [&](const TargetBinding& binding) {
+                return binding.proxied || binding.stagedTemporary != nullptr || binding.dump != nullptr ||
+                    resources->ReadsImageRange(binding.color.MemoryAddress(), binding.color.bytes) ||
+                    resources->ReadsOverlap(binding.color.MemoryAddress(), binding.color.bytes) ||
+                    (binding.resident != nullptr && resources->ReadsImage(binding.resident.get()));
+            })) return individual();
+        for (const auto address : args->runArguments) {
+            if (address % alignof(std::uint32_t) != 0 ||
+                !GuestMemory::Accessible(reinterpret_cast<const void*>(address), args->recordBytes) ||
+                IndirectRecordsPending(context, address, args->recordBytes)) return individual();
+        }
+        auto member = *args;
+        member.runArguments = {};
+        records.reserve(args->runArguments.size());
+        for (const auto address : args->runArguments) {
+            member.arguments = address;
+            records.push_back(Pm4::ReadDrawArguments(member, 0));
+        }
+        indirect.records = records;
+        if (std::ranges::none_of(records, [&](const Pm4::DrawArguments& record) { return ResolveIndirectRecord(draw, inputs, *args, record).has_value(); })) return skipDraw();
+        if (completion) completionRunBatches.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -6265,6 +6301,9 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
 
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const PreparedDraw* preparedDraw, const std::function<bool()>& deviceCurrent) {
     const DepthCopySourceScope depthCopySource(state.depthCopySource);
+    if (draw.indirect && !draw.indirect->runArguments.empty() &&
+        (state.tessellationCapture || state.stages.tessellationGeometry || state.stages.mesh || state.quadList ||
+         StripPatches(state, shaders) || indexAliasesColor(state, draw, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize))) return DrawResult::NeedsIndividualRecords;
     if (draw.indirect && draw.indirect->capturedRecords) {
         const auto& args = *draw.indirect;
         if (indexAliasesColor(state, draw, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize)) return DrawResult::NeedsIndividualRecords;
@@ -6797,6 +6836,10 @@ FragmentOutputLookups ThreadFragmentOutputLookups() {
     return ThreadScratch<LastFragmentOutputs, LastFragmentOutputsTag>().lookups;
 }
 
+
+std::uint64_t CompletionRunBatches() {
+    return completionRunBatches.load(std::memory_order_relaxed);
+}
 
 VkDrawCounts TakeVkDrawCounts() {
     VkDrawCounts counts;
