@@ -46,6 +46,11 @@ bool& Driver::gateOpened() {
     return opened;
 }
 
+std::size_t& Driver::groupAheadLabelBoundary() {
+    static thread_local std::size_t boundary = std::numeric_limits<std::size_t>::max();
+    return boundary;
+}
+
 std::uint64_t Driver::DispatchesAdoptedAhead() const {
     return dispatchesAdoptedAhead.load(std::memory_order_relaxed);
 }
@@ -85,6 +90,7 @@ bool& WalkingAhead() {
 void Driver::clearResolvedAhead() {
     PreviewedUntil() = 0;
     skippedEmptyIndirectEnd() = 0;
+    groupAheadLabelBoundary() = std::numeric_limits<std::size_t>::max();
     PrebuiltUntil() = 0;
     if (WalkingAhead()) {
         PipelinesAtWalk() = VulkanDevice::ComputePipelineCounts().created;
@@ -150,6 +156,7 @@ bool OverlapsLabel(std::span<const ShaderRecompiler::MemoryRegion> regions, cons
 
 void Driver::resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from, bool gateOpen) {
     static const bool allQueues = std::getenv("APS5_GROUP_CAPTURE_ALL_QUEUES") != nullptr;
+    static const bool stopAtLabels = std::getenv("APS5_NO_GROUP_AHEAD_LABEL_STOP") == nullptr;
     static const bool prebuildGraphicsQueue = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr;
     const bool prebuildOnly = submission.queue == 0 && (!allQueues || pipelineDispatch());
     static const bool probing = std::getenv("APS5_PROBE_DISPATCH") != nullptr;
@@ -285,6 +292,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         }
     }
     std::size_t cursor = from;
+    bool resolvedInRun = false;
     while (cursor < commands.size()) {
         const auto header = commands[cursor];
         if (Pm4::FillerPacket(header)) {
@@ -406,6 +414,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     break;
                 }
                 writes.insert(writes.end(), itemWrites.begin(), itemWrites.end());
+                resolvedInRun = true;
             } else {
                 ++stats.unknownWrites;
                 break;
@@ -427,6 +436,10 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                 continue;
             }
             if (!label) break;
+            if (stopAtLabels && !prebuildOnly && resolvedInRun) {
+                groupAheadLabelBoundary() = cursor;
+                break;
+            }
             NoteLabel(labels, label->address, label->Bytes());
             writes.emplace_back(label->address, label->address + label->Bytes().size());
         } else if (opcode != 0x3f && opcode != 0x42 && opcode != 0x46 && opcode != 0x58) {
