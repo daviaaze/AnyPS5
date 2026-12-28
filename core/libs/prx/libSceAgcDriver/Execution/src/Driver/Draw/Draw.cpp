@@ -2024,7 +2024,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             const auto block = !tail.lowerDrawBase ? DrawRunBlock::NotLowered
                 : tail.behindWait ? DrawRunBlock::BehindWait
                 : !drawHit || verifyHit ? DrawRunBlock::NotHit
-                : patchedStages ? DrawRunBlock::PatchedData
+                : patchedStages && !DrawRun::PatchedStagesAllowed() ? DrawRunBlock::PatchedData
                 : !tail.userPatches.empty() || dataEntry != nullptr ? DrawRunBlock::UserWords
                 : drawParameters.indirect->count != 1 || drawParameters.indirect->countIndirect ? DrawRunBlock::MultiRecord
                 : Graphics::ShadersWriteMemory(stages) ? DrawRunBlock::ShaderWrites
@@ -2036,7 +2036,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         if (tail.lowerDrawBase && registerKey && canOpenRun() && drawParameters.indirect->count == 1 &&
             !drawParameters.indirect->countIndirect && tail.userPatches.empty() && dataEntry == nullptr &&
             (!drawParameters.indexed || drawParameters.indirect->indexLimitOnCpu) &&
-            !patchedStages && !forcedBarycentrics && stages.size() == programs.size() &&
+            (!patchedStages || DrawRun::PatchedStagesAllowed()) && !forcedBarycentrics && stages.size() == programs.size() &&
             !verifyHit && !verifyDrawRecipe() && !verifyDrawDataHits() && !gpuLock.owns_lock() &&
             !Graphics::ShadersWriteMemory(stages)) {
             auto runWrites = withDccKeys(writes);

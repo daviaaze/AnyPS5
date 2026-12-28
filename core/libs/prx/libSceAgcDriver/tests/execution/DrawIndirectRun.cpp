@@ -223,6 +223,14 @@ std::uint64_t Hash(std::uint64_t hash, const Target& target) {
     return hash;
 }
 
+void SetColorWord(float value) {
+    ColorWord[0] = std::bit_cast<std::uint32_t>(value);
+}
+
+void ChangeColorDuringRun() {
+    if (DrawRun::Active()) SetColorWord(0.4f);
+}
+
 void RepeatTriangle() {
     for (std::size_t index = 0; index < Indices.size(); ++index) Indices[index] = static_cast<std::uint16_t>(index % 3);
 }
@@ -269,6 +277,35 @@ void Accumulate(bool requireRuns) {
     if (requireRuns) Require(DrawRun::LoweredBatches() > batches, "the accumulating members did not take the lowered batch path");
     Require(std::ranges::all_of(TargetA, [&](std::byte value) { return value == std::byte{0} || value == Sum; }), "a pixel does not hold the sum of every drawable member");
     Require(std::ranges::find(TargetA, Sum) != TargetA.end(), "the accumulating members drew nothing");
+}
+
+std::uint64_t DrawRefreshedData(bool requireRuns) {
+    constexpr std::array<std::array<std::uint32_t, RecordWords>, 2> Members{{{3, 1, 0, 0, 0}, {3, 1, 0, 0, 0}}};
+    RepeatTriangle();
+    FeedbackSource = ColorWord.data();
+    const auto draw = [&](std::size_t members) {
+        std::ranges::fill(TargetA, std::byte{0});
+        auto words = BuildMembers(std::span(Members).first(members), true, false);
+        Submit(words, "the refreshed data draws");
+        Flush(TargetA);
+        std::uint32_t pixel = 0;
+        std::memcpy(&pixel, TargetA.data(), sizeof(pixel));
+        return pixel;
+    };
+    SetColorWord(1.0f);
+    for (int attempt = 0; attempt < 4; ++attempt) Require(draw(1) == 0xff0000ffu, "the warm-up did not draw the color in memory");
+    SetColorWord(0.2f);
+    const auto batches = DrawRun::LoweredBatches();
+    Require(draw(2) == 0x33000033u, "draws whose data words were refreshed did not draw the color in memory");
+    if (requireRuns) Require(DrawRun::LoweredBatches() > batches, "draws whose data words were refreshed formed no lowered batch");
+    const auto hash = Hash(0xcbf29ce484222325ull, TargetA);
+    if (requireRuns) {
+        AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&ChangeColorDuringRun);
+        const auto changed = draw(2);
+        AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
+        Require(changed == 0x66000066u, "a draw joined a run although the data words it reads had changed");
+    }
+    return hash;
 }
 
 void DrawIntoCapture(bool requireRuns) {
@@ -319,14 +356,21 @@ int main(int argc, char** argv) {
     try {
         bool lowered = false;
         bool accumulate = false;
+        bool dataHit = false;
         for (int argument = 2; argument < argc; ++argument) {
             const std::string_view flag = argv[argument];
-            Require(flag == "--lowered" || flag == "--completion" || flag == "--accumulate" || flag == "--feedback", "expected a run mode and optional --lowered, --completion, --accumulate or --feedback");
+            if (flag == "--data-hit") {
+                dataHit = true;
+                continue;
+            }
+            Require(flag == "--lowered" || flag == "--completion" || flag == "--accumulate" || flag == "--feedback", "expected a run mode and optional --lowered, --completion, --accumulate, --feedback or --data-hit");
             (flag == "--lowered" ? lowered : flag == "--completion" ? Completion : flag == "--accumulate" ? accumulate : Feedback) = true;
         }
         Require(!Completion || lowered, "--completion needs --lowered");
         Require(!accumulate || (lowered && !Completion && !Feedback), "--accumulate needs --lowered alone");
         Require(!Feedback || (!lowered && !Completion), "--feedback takes no other flag");
+        Require(!dataHit || (lowered && !Completion && !accumulate && !Feedback), "--data-hit needs --lowered alone");
+        if (dataHit) Feedback = true;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -357,6 +401,13 @@ int main(int argc, char** argv) {
         if (Completion) ColorRoot[0] = reinterpret_cast<std::uintptr_t>(ColorWord.data());
         const auto pixel = Feedback ? std::span<const std::uint32_t>(FeedbackPixelCode) : Completion ? std::span<const std::uint32_t>(ChasedPixelCode) : std::span<const std::uint32_t>(PixelCode);
         Register(PixelHeader, pixel.data(), pixel.size_bytes(), 1);
+        if (dataHit) {
+            const auto pixels = DrawRefreshedData(mode == "--require-runs");
+            if (mode == "--forbid-runs") Require(DrawRun::RunsFormed() == 0, "a draw run formed although runs were turned off");
+            std::printf("pixels=%016llx runs=%llu\n", static_cast<unsigned long long>(pixels), static_cast<unsigned long long>(DrawRun::RunsFormed()));
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         if (accumulate || Feedback) {
             if (accumulate) Accumulate(mode == "--require-runs");
             else DrawIntoCapture(mode == "--require-runs");

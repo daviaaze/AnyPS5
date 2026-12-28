@@ -30,8 +30,17 @@ if(BUILD_TESTING)
             -DWORKING_DIRECTORY=${CMAKE_SOURCE_DIR}
             -DFEEDBACK=ON
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/DrawIndirectRunCompare.cmake)
-    set_tests_properties(agc_driver_draw_indirect_run_accumulate_pixels agc_driver_draw_indirect_run_feedback_pixels agc_driver_draw_indirect_run_pixels agc_driver_draw_indirect_run_lowered_pixels agc_driver_draw_indirect_run_lowered_completion_pixels PROPERTIES TIMEOUT 300 SKIP_REGULAR_EXPRESSION "draw indirect run comparison: skipped")
+    add_test(NAME agc_driver_draw_indirect_run_data_hit_pixels COMMAND ${CMAKE_COMMAND}
+            -DFIXTURE=$<TARGET_FILE:agc_driver_draw_indirect_run_tests>
+            -DWORKING_DIRECTORY=${CMAKE_SOURCE_DIR}
+            -DLOWERED=ON
+            -DDATA_HIT=ON
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/DrawIndirectRunCompare.cmake)
+    string(REPLACE ";APS5_NO_BASE_VERTEX_BUILTIN=1" "" loweredRunEnvironment "${drawRunEnvironment}")
+    add_test(NAME agc_driver_draw_indirect_run_data_hit_opt_out COMMAND agc_driver_draw_indirect_run_tests --forbid-runs --lowered --data-hit)
+    set_tests_properties(agc_driver_draw_indirect_run_data_hit_opt_out PROPERTIES ENVIRONMENT "${loweredRunEnvironment};APS5_NO_PATCHED_DRAW_RUNS=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_draw_indirect_run_data_hit_pixels agc_driver_draw_indirect_run_accumulate_pixels agc_driver_draw_indirect_run_feedback_pixels agc_driver_draw_indirect_run_pixels agc_driver_draw_indirect_run_lowered_pixels agc_driver_draw_indirect_run_lowered_completion_pixels PROPERTIES TIMEOUT 300 SKIP_REGULAR_EXPRESSION "draw indirect run comparison: skipped")
     if(WIN32)
-        set_tests_properties(agc_driver_draw_indirect_run_formed agc_driver_draw_indirect_run_disabled agc_driver_draw_indirect_run_accumulate_pixels agc_driver_draw_indirect_run_feedback_pixels agc_driver_draw_indirect_run_pixels agc_driver_draw_indirect_run_lowered_pixels agc_driver_draw_indirect_run_lowered_completion_pixels PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_draw_indirect_run_formed agc_driver_draw_indirect_run_disabled agc_driver_draw_indirect_run_data_hit_pixels agc_driver_draw_indirect_run_data_hit_opt_out agc_driver_draw_indirect_run_accumulate_pixels agc_driver_draw_indirect_run_feedback_pixels agc_driver_draw_indirect_run_pixels agc_driver_draw_indirect_run_lowered_pixels agc_driver_draw_indirect_run_lowered_completion_pixels PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

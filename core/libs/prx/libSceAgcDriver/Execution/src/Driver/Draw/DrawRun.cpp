@@ -73,6 +73,11 @@ void DrawRun::Seal(DrawRunSeal reason) {
     Driver::Get().sealDrawRun(reason);
 }
 
+bool DrawRun::PatchedStagesAllowed() {
+    static const bool allowed = std::getenv("APS5_NO_PATCHED_DRAW_RUNS") == nullptr;
+    return allowed;
+}
+
 bool DrawRun::Profiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     return profiled;

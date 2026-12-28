@@ -22,6 +22,7 @@ public:
     static void Seal(DrawRunSeal reason);
     static void SealStatePacket();
     static bool Profiled();
+    static bool PatchedStagesAllowed();
     static void NoteBlocked(DrawRunBlock block);
     static void NoteEndingPacket(std::uint32_t opcode);
     static void NoteEnded(DrawRunSeal reason, std::uint64_t key);
