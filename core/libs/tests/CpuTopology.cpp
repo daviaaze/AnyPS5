@@ -223,8 +223,9 @@ static void PartitionTests() {
     Require(dual.cores.size() == 12 && dual.l3.size() == 2, "sysfs reports twelve cores across two L3 domains");
     const auto ccd = Select(dual, Mode::Auto);
     Require(ccd && ccd->mode == Mode::Ccd && ccd->driver == Cpus("0-5,12-17") &&
-            ccd->guest == Cpus("6-11,18-23") && ccd->worker == ccd->driver && ccd->committer == ccd->driver,
-            "auto floats graphics threads on the first eligible L3 domain");
+            ccd->guest == Cpus("6-11,18-23") && ccd->worker == ccd->driver && ccd->committer == ccd->driver &&
+            ccd->helper == ccd->guest,
+            "auto floats graphics threads on the first eligible L3 domain and leaves host helpers with the guest");
     const auto pin = Select(dual, Mode::Pin);
     Require(pin && pin->driver == Cpus("0-1,12-13") && pin->guest == Cpus("2-11,14-23") &&
             pin->worker == Cpus("0") && pin->committer == Cpus("1") && pin->otherDriver == Cpus("0-1"),

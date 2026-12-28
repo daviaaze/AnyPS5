@@ -32,6 +32,7 @@ struct Partition {
     CpuMask worker;
     CpuMask committer;
     CpuMask otherDriver;
+    CpuMask helper;
 };
 
 std::optional<CpuMask> ParseCpuList(std::string_view list);

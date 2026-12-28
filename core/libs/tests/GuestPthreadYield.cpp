@@ -101,7 +101,7 @@ static void* APS5_VABI CheckGuestPlacement(void* arg) {
     return nullptr;
 }
 
-static int PartitionIntegration() {
+static int PartitionIntegration(bool helpersOnDriver) {
     const auto launch = AllowedHostCpus();
     if (launch.count() < 3) return 77;
     unsigned cpus[3] = {};
@@ -119,6 +119,9 @@ static int PartitionIntegration() {
     Require(setenv("APS5_DRIVER_CPUS", std::to_string(cpus[0]).c_str(), 1) == 0);
     const auto guestList = std::to_string(cpus[1]) + ',' + std::to_string(cpus[2]);
     Require(setenv("APS5_GUEST_CPUS", guestList.c_str(), 1) == 0);
+    const auto helpers = helpersOnDriver ? driver : guest;
+    Require((helpersOnDriver ? setenv("APS5_HELPER_CPUS", std::to_string(cpus[0]).c_str(), 1)
+                             : unsetenv("APS5_HELPER_CPUS")) == 0);
 
     std::atomic<bool> initialized{false};
     std::thread existing([&] {
@@ -147,7 +150,7 @@ static int PartitionIntegration() {
     std::thread queue([&] {
         Require(CpuPartition::CpuPartitionPinDriver_nid_no_patch(CpuPartition::DriverThread::Worker));
         Require(AllowedHostCpus() == driver);
-        std::thread helper([&] { Require(AllowedHostCpus() == guest); });
+        std::thread helper([&] { Require(AllowedHostCpus() == helpers); });
         helper.join();
     });
     queue.join();
@@ -157,7 +160,8 @@ static int PartitionIntegration() {
 
 int main(int argc, char** argv) {
 #ifdef __linux__
-    if (argc == 2 && std::string_view(argv[1]) == "partition") return PartitionIntegration();
+    if (argc == 2 && std::string_view(argv[1]) == "partition") return PartitionIntegration(false);
+    if (argc == 2 && std::string_view(argv[1]) == "partition-helpers") return PartitionIntegration(true);
     Require(setenv("APS5_CPU_PARTITION", "off", 1) == 0);
 #else
     static_cast<void>(argc);
