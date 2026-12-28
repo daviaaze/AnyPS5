@@ -9,6 +9,7 @@
 namespace AgcDriver::DriverDetail {
 
 enum class DrawRunSeal : std::uint8_t { Key, NotIndirect, Packet, Predication, Flush, Enqueue, Drain, Labels, Captured, EmptyIndirect, MultiRecord, Unsupported, Refused, Overlap, Cap, Finisher, Reads, End, Count };
+enum class DrawRunBlock : std::uint8_t { NotLowered, Labels, BehindWait, NotHit, PatchedData, UserWords, MultiRecord, ShaderWrites, Feedback, Other, Count };
 
 class DrawRun {
 public:
@@ -20,6 +21,11 @@ public:
     static std::shared_ptr<void>& Slot();
     static void Seal(DrawRunSeal reason);
     static void SealStatePacket();
+    static bool Profiled();
+    static void NoteBlocked(DrawRunBlock block);
+    static void NoteEndingPacket(std::uint32_t opcode);
+    static void NoteEnded(DrawRunSeal reason, std::uint64_t key);
+    static void NoteOpened(std::uint64_t key);
     static void NoteSealed(DrawRunSeal reason, std::size_t members);
     static std::string TakeReport();
     static std::uint64_t RunsFormed();
