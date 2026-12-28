@@ -762,6 +762,11 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
 
 bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* value) {
     auto& self = *static_cast<ShaderMemory*>(context);
+    return self.readWord(address, value, false);
+}
+
+bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool suppliedRangeSpilled) {
+    auto& self = *this;
     if (address % sizeof(*value) != 0 || address > std::numeric_limits<std::uint64_t>::max() - sizeof(*value)) {
         throw std::runtime_error("AGC driver: invalid shader memory read address");
     }
@@ -779,7 +784,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         }
         if (next != self.initial.end() && next->first - address < sizeof(*value)) throw std::runtime_error("AGC driver: shader memory read overlaps a snapshot boundary");
     }
-    if (!self.supplied.empty()) self.spillTouching(address, address + sizeof(*value));
+    if (!suppliedRangeSpilled && !self.supplied.empty()) self.spillTouching(address, address + sizeof(*value));
     auto& page = self.page(address & ~static_cast<std::uint64_t>(PageBytes - 1));
     const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
     if (!page.valid.Test(index) && page.lazy) {
@@ -1005,7 +1010,8 @@ bool ShaderMemory::overlapsInitial(std::uint64_t begin, std::uint64_t end) const
 
 bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count) {
     auto& self = *static_cast<ShaderMemory*>(context);
-    if (!self.supplied.empty() && count != 0) self.spillTouching(address, count > (std::numeric_limits<std::uint64_t>::max() - address) / sizeof(std::uint32_t) ? std::numeric_limits<std::uint64_t>::max() : address + count * sizeof(std::uint32_t));
+    const bool rangeFits = count <= (std::numeric_limits<std::uint64_t>::max() - address) / sizeof(std::uint32_t);
+    if (!self.supplied.empty() && count != 0) self.spillTouching(address, rangeFits ? address + count * sizeof(std::uint32_t) : std::numeric_limits<std::uint64_t>::max());
     const auto startAddress = address;
     auto* const startValues = values;
     const auto startCount = count;
@@ -1062,7 +1068,7 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                         const auto remainingWords = std::min<std::uint64_t>(strideWords - inRecord, startCount - (offsetWords + word));
                         self.descriptorSpanBytes = static_cast<std::size_t>(remainingWords * sizeof(std::uint32_t));
                     }
-                    const bool ok = read(context, address + word * sizeof(std::uint32_t), values + word);
+                    const bool ok = self.readWord(address + word * sizeof(std::uint32_t), values + word, rangeFits);
                     self.descriptorSpanBytes = savedSpanBytes;
                     if (!ok) {
                         return false;
