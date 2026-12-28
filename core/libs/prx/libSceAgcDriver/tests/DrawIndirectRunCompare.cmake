@@ -11,6 +11,12 @@ if(LOWERED)
 else()
     list(APPEND runEnvironment "APS5_NO_BASE_VERTEX_BUILTIN=1")
 endif()
+if(ACCUMULATE)
+    list(APPEND fixtureArgs --accumulate)
+endif()
+if(FEEDBACK)
+    list(APPEND fixtureArgs --feedback)
+endif()
 execute_process(
         COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_NO_DRAW_RUNS ${runEnvironment} "${FIXTURE}" --require-runs ${fixtureArgs}
         WORKING_DIRECTORY "${WORKING_DIRECTORY}"

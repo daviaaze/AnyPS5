@@ -1647,6 +1647,10 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         }
         return chosen;
     };
+    const auto writesFeedCapture = [&](const auto& writes, const auto& reads) {
+        return std::ranges::any_of(reads, [&](const auto& range) { return RangesOverlap(writes, range.first, range.second); }) ||
+            std::ranges::any_of(memory, [&](const auto& region) { return RangesOverlap(writes, region.guestAddress, region.guestAddress + region.bytes.size()); });
+    };
     const auto canOpenRun = [&] {
         return DrawRun::Permitted() && !DrawRun::Active() && !tail.behindWait && drawHit && tail.queue != nullptr && submission.queue == 0 &&
             !queue.splitRenderExtent && !traceIndirect && trace.token == 0 && traceToken == 0 && dumpTarget == 0 && dumpSlot1 == 0 &&
@@ -1918,9 +1922,9 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     }
                 }
                 auto writes = drawWriteRanges(graphics, stages);
-                if (recipePlan && records.size() == 1 && canOpenRun() && !Graphics::ShadersWriteMemory(stages)) {
-                    auto reads = QueuedDrawReadRanges(Pm4::DrawParameters{}, stages);
-                    auto run = makeRun(std::move(writes), std::move(reads));
+                auto captureReads = QueuedDrawReadRanges(Pm4::DrawParameters{}, stages);
+                if (recipePlan && records.size() == 1 && canOpenRun() && !Graphics::ShadersWriteMemory(stages) && !writesFeedCapture(writes, captureReads)) {
+                    auto run = makeRun(std::move(writes), std::move(captureReads));
                     run->path = *indirectCpu;
                     run->recipe = std::move(recipe);
                     run->recipeStages = std::move(recipeStages);
@@ -2010,10 +2014,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             !patchedStages && !forcedBarycentrics && stages.size() == programs.size() &&
             !verifyHit && !verifyDrawRecipe() && !verifyDrawDataHits() && !gpuLock.owns_lock() &&
             !Graphics::ShadersWriteMemory(stages)) {
-            const auto sharedRead = [&](const auto& range) { return RangesOverlap(writes, range.first, range.second); };
-            if (std::ranges::none_of(reads, sharedRead) && std::ranges::none_of(memory, [&](const auto& region) {
-                return RangesOverlap(writes, region.guestAddress, region.guestAddress + region.bytes.size());
-            })) {
+            if (!writesFeedCapture(writes, reads)) {
                 auto run = makeRun(std::move(writes), std::move(reads));
                 run->indirectShape = IndirectDrawShape(drawParameters, true);
                 run->draws.push_back(drawParameters);

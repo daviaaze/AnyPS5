@@ -1116,6 +1116,9 @@ struct DrawProfile {
     std::uint64_t indirectRewritten = 0;
     std::uint64_t indirectEmpty = 0;
     double indirectReadUs = 0;
+    std::uint64_t indexLimitReads = 0;
+    std::uint64_t indexLimitWaits = 0;
+    double indexLimitWaitUs = 0;
     // Draw packets that drew nothing, by DrawSkip, and their time.
     std::array<std::uint64_t, static_cast<std::size_t>(DrawSkip::Count)> skips{};
     std::array<double, static_cast<std::size_t>(DrawSkip::Count)> skipUs{};
@@ -1282,6 +1285,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
             if (profile.indirect[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", IndirectDrawPathNames[i], static_cast<unsigned long long>(profile.indirect[i]));
         }
         if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "), empty skipped before their stages %llu, argument reads %.1f ms", static_cast<unsigned long long>(profile.indirectEmpty), profile.indirectReadUs / 1000.0);
+        if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), ", index limit reads %llu (%llu waited for the GPU, %.1f ms)", static_cast<unsigned long long>(profile.indexLimitReads), static_cast<unsigned long long>(profile.indexLimitWaits), profile.indexLimitWaitUs / 1000.0);
     }
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; skipped packets:");
     for (std::size_t i = 0; i < profile.skips.size() && room(); ++i) {
@@ -1336,6 +1340,9 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     profile.indirect.fill(0);
     profile.indirectRewritten = 0;
     profile.indirectReadUs = 0;
+    profile.indexLimitReads = 0;
+    profile.indexLimitWaits = 0;
+    profile.indexLimitWaitUs = 0;
     profile.skips.fill(0);
     profile.skipUs.fill(0);
 }
@@ -5556,10 +5563,22 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             // The reads wait for the producing batch through the flush hook, as the driver's
             // resolve did for every indirect dispatch before its GPU path.
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool countLimitRead = profile && args->indexLimitOnCpu;
+            const auto limitWaitsBefore = countLimitRead ? Recorder::ThreadHookWaits() : 0u;
+            const auto limitWaitedBefore = countLimitRead ? Recorder::ThreadWaitedMs() : 0.0;
             FinishLeaseWrites();
             const auto count = std::min(args->countIndirect ? Pm4::ReadDrawCount(*args) : args->count, args->count);
             records.reserve(count);
             for (std::uint32_t record = 0; record < count; ++record) records.push_back(Pm4::ReadDrawArguments(*args, record));
+            if (countLimitRead) {
+                const auto waits = Recorder::ThreadHookWaits() - limitWaitsBefore;
+                const auto waitedMs = Recorder::ThreadWaitedMs() - limitWaitedBefore;
+                auto& stats = Profile();
+                std::lock_guard lock(stats.mutex);
+                ++stats.indexLimitReads;
+                if (waits != 0) ++stats.indexLimitWaits;
+                stats.indexLimitWaitUs += waitedMs * 1000.0;
+            }
             if (profile) indirect.readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
             if (inputs.listRestartPrimitive != 0) CompactIndirectListRestart(context, draw, inputs, records);
             if (!stencilReferences.empty()) {
@@ -5787,6 +5806,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             member.arguments = address;
             records.push_back(Pm4::ReadDrawArguments(member, 0));
         }
+        indirect.path.reset();
         indirect.records = records;
         if (std::ranges::none_of(records, [&](const Pm4::DrawArguments& record) { return ResolveIndirectRecord(draw, inputs, *args, record).has_value(); })) return skipDraw();
         if (completion) completionRunBatches.fetch_add(1, std::memory_order_relaxed);

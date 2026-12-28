@@ -47,11 +47,13 @@ alignas(256) constexpr auto LoweredVertexCode = [] {
 }();
 alignas(256) constexpr std::array<std::uint32_t, 8> PixelCode{0x7e000200u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 14> ChasedPixelCode{0xf4040080u, 0xfa000000u, 0xbf8cc07fu, 0xf4000101u, 0xfa000000u, 0xbf8cc07fu, 0x7e000204u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 14> FeedbackPixelCode{0xf4000100u, 0xfa000000u, 0xbf8cc07fu, 0x7e000204u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 9> WriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
 
 alignas(256) std::array<std::uint32_t, 4> ColorWord{0x3f800000u, 0, 0, 0};
 alignas(256) std::array<std::uint64_t, 4> ColorRoot{};
 bool Completion = false;
+bool Feedback = false;
 constexpr std::size_t TargetBlock = 65536;
 using Target = std::span<std::byte>;
 Target TargetA, TargetB, TargetC, TargetD;
@@ -89,7 +91,7 @@ void Append(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::initia
 
 void AppendState(std::vector<std::uint32_t>& words, bool lowered) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(lowered ? LoweredVertexCode.data() : VertexCode.data());
-    const auto pixel = reinterpret_cast<std::uintptr_t>(Completion ? ChasedPixelCode.data() : PixelCode.data());
+    const auto pixel = reinterpret_cast<std::uintptr_t>(Feedback ? FeedbackPixelCode.data() : Completion ? ChasedPixelCode.data() : PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000}, {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0}, {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
@@ -113,8 +115,9 @@ void AppendState(std::vector<std::uint32_t>& words, bool lowered) {
     else Append(words, 0x76, {BaseVertexLocation, 0});
     Append(words, 0x76, {0x008, static_cast<std::uint32_t>(pixel >> 8u)});
     Append(words, 0x76, {0x009, static_cast<std::uint32_t>(pixel >> 40u)});
-    Append(words, 0x76, {0x00b, Completion ? 4u : 2u});
-    if (Completion) Append(words, 0x76, {0x00c, Low(ColorRoot.data()), High(ColorRoot.data())});
+    Append(words, 0x76, {0x00b, Completion || Feedback ? 4u : 2u});
+    if (Feedback) Append(words, 0x76, {0x00c, Low(TargetA.data()), High(TargetA.data())});
+    else if (Completion) Append(words, 0x76, {0x00c, Low(ColorRoot.data()), High(ColorRoot.data())});
     else Append(words, 0x76, {0x00c, std::bit_cast<std::uint32_t>(1.0f)});
 }
 
@@ -219,17 +222,92 @@ std::uint64_t Hash(std::uint64_t hash, const Target& target) {
     return hash;
 }
 
+void RepeatTriangle() {
+    for (std::size_t index = 0; index < Indices.size(); ++index) Indices[index] = static_cast<std::uint16_t>(index % 3);
+}
+
+std::vector<std::uint32_t> BuildMembers(std::span<const std::array<std::uint32_t, RecordWords>> members, bool lowered, bool accumulate) {
+    for (std::size_t member = 0; member < members.size(); ++member) std::ranges::copy(members[member], CpuRecords.begin() + static_cast<std::ptrdiff_t>(member * RecordWords));
+    std::vector<std::uint32_t> words;
+    AppendState(words, lowered);
+    if (accumulate) {
+        Append(words, 0x69, {0x1e0, 0x40000101});
+        Append(words, 0x76, {0x00c, std::bit_cast<std::uint32_t>(1.0f / 255.0f)});
+    }
+    AppendTarget(words, TargetA);
+    Append(words, 0x2a, {0});
+    Append(words, 0x26, {Low(Indices.data()), High(Indices.data())});
+    Append(words, 0x13, {IndexLimit});
+    Append(words, 0x11, {1, Low(CpuRecords.data()), High(CpuRecords.data())});
+    for (std::size_t member = 0; member < members.size(); ++member) {
+        Append(words, 0x25, {static_cast<std::uint32_t>(member * RecordWords * sizeof(std::uint32_t)), BaseVertexLocation, lowered ? BaseInstanceLocation : 0u, 0});
+    }
+    return words;
+}
+
+void Accumulate(bool requireRuns) {
+    constexpr std::array<std::array<std::uint32_t, RecordWords>, 6> Members{{
+        {3, 1, 0, 0, 0}, {3, 2, 0, 0, 0}, {3, 4, 0, 0, 0}, {3, 8, 0, 0, 0},
+        {3, 16, IndexLimit, 0, 0}, {6, 32, IndexLimit - 3, 0, 0},
+    }};
+    constexpr std::byte Sum{1 + 2 + 4 + 8 + 32};
+    RepeatTriangle();
+    std::ranges::fill(TargetA, std::byte{0});
+    auto warm = BuildMembers(std::span(Members).first(1), true, true);
+    Submit(warm, "the accumulating warm-up");
+    Flush(TargetA);
+    std::ranges::fill(TargetA, std::byte{0});
+    static_cast<void>(AgcDriver::Graphics::TakeVkDrawCounts());
+    const auto batches = DrawRun::LoweredBatches();
+    auto words = BuildMembers(Members, true, true);
+    Submit(words, "the accumulating members");
+    Flush(TargetA);
+    const auto counts = AgcDriver::Graphics::TakeVkDrawCounts();
+    Require(counts.indirect == 0, "a lowered member was drawn from its raw record");
+    Require(counts.indexed == 5, "expected five clamped indexed draws, recorded " + std::to_string(counts.indexed));
+    if (requireRuns) Require(DrawRun::LoweredBatches() > batches, "the accumulating members did not take the lowered batch path");
+    Require(std::ranges::all_of(TargetA, [&](std::byte value) { return value == std::byte{0} || value == Sum; }), "a pixel does not hold the sum of every drawable member");
+    Require(std::ranges::find(TargetA, Sum) != TargetA.end(), "the accumulating members drew nothing");
+}
+
+void DrawIntoCapture() {
+    constexpr std::array<std::array<std::uint32_t, RecordWords>, 2> Members{{{3, 1, 0, 0, 0}, {3, 1, 0, 0, 0}}};
+    constexpr float Initial = 1.0f;
+    constexpr std::uint32_t Stale = 0xff0000ffu;
+    RepeatTriangle();
+    const auto reset = [&] {
+        std::ranges::fill(TargetA, std::byte{0});
+        std::memcpy(TargetA.data(), &Initial, sizeof(Initial));
+    };
+    reset();
+    auto warm = BuildMembers(std::span(Members).first(1), false, false);
+    Submit(warm, "the feedback warm-up");
+    Flush(TargetA);
+    reset();
+    const auto runs = DrawRun::RunsFormed();
+    auto words = BuildMembers(Members, false, false);
+    Submit(words, "the feedback draws");
+    Flush(TargetA);
+    std::uint32_t first = 0;
+    std::memcpy(&first, TargetA.data(), sizeof(first));
+    Require(DrawRun::RunsFormed() == runs, "a run formed although its draws write the bytes their capture reads");
+    Require(first != Stale, "the second draw reused the capture the first draw overwrote");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         bool lowered = false;
+        bool accumulate = false;
         for (int argument = 2; argument < argc; ++argument) {
             const std::string_view flag = argv[argument];
-            Require(flag == "--lowered" || flag == "--completion", "expected a run mode and optional --lowered or --completion");
-            (flag == "--lowered" ? lowered : Completion) = true;
+            Require(flag == "--lowered" || flag == "--completion" || flag == "--accumulate" || flag == "--feedback", "expected a run mode and optional --lowered, --completion, --accumulate or --feedback");
+            (flag == "--lowered" ? lowered : flag == "--completion" ? Completion : flag == "--accumulate" ? accumulate : Feedback) = true;
         }
         Require(!Completion || lowered, "--completion needs --lowered");
+        Require(!accumulate || (lowered && !Completion && !Feedback), "--accumulate needs --lowered alone");
+        Require(!Feedback || (!lowered && !Completion), "--feedback takes no other flag");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -258,8 +336,16 @@ int main(int argc, char** argv) {
         const auto& vertex = lowered ? LoweredVertexCode : VertexCode;
         Register(VertexHeader, vertex.data(), sizeof(vertex), 2);
         if (Completion) ColorRoot[0] = reinterpret_cast<std::uintptr_t>(ColorWord.data());
-        const auto& pixel = Completion ? std::span<const std::uint32_t>(ChasedPixelCode) : std::span<const std::uint32_t>(PixelCode);
+        const auto pixel = Feedback ? std::span<const std::uint32_t>(FeedbackPixelCode) : Completion ? std::span<const std::uint32_t>(ChasedPixelCode) : std::span<const std::uint32_t>(PixelCode);
         Register(PixelHeader, pixel.data(), pixel.size_bytes(), 1);
+        if (accumulate || Feedback) {
+            if (accumulate) Accumulate(mode == "--require-runs");
+            else DrawIntoCapture();
+            if (mode == "--forbid-runs") Require(DrawRun::RunsFormed() == 0, "a draw run formed with APS5_NO_DRAW_RUNS set");
+            std::printf("pixels=%016llx runs=%llu\n", static_cast<unsigned long long>(Hash(0xcbf29ce484222325ull, TargetA)), static_cast<unsigned long long>(DrawRun::RunsFormed()));
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         const std::array<std::array<std::uint16_t, 3>, 6> windows{{{0, 1, 2}, {1, 2, 3}, {0, 2, 3}, {2, 3, 4}, {0, 1, 3}, {1, 3, 4}}};
         for (std::size_t window = 0; window < windows.size(); ++window) std::copy(windows[window].begin(), windows[window].end(), Indices.begin() + static_cast<std::ptrdiff_t>(window * 3));
         std::copy(windows[1].begin(), windows[1].end(), Indices.begin() + IndexLimit);
