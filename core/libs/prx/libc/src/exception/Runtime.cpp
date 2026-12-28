@@ -17,6 +17,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__) && defined(__x86_64__)
+namespace LibcCrashReport {
+void TerminateStack(const char* origin) noexcept;
+}
+#endif
+
 #ifdef __APPLE__
 namespace {
 
@@ -141,6 +147,9 @@ const char* CaughtWhat(const char** typeName) {
 
 inline std::atomic<void(*)()> terminateHandler {DefaultTerminate};
 [[noreturn]] void InvokeTerminate(void (*handler)()) {
+#if defined(__linux__) && defined(__x86_64__)
+    LibcCrashReport::TerminateStack("guest ABI");
+#endif
     const bool runtimeHandler = handler == nullptr || handler == DefaultTerminate || handler == std::abort;
     if (runtimeHandler) LibcRunReportTerminate_nid_no_patch(CaughtWhat(nullptr));
     try { if (handler) handler(); } catch (...) {}

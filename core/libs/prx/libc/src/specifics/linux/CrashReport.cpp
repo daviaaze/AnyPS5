@@ -20,8 +20,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
+#include <exception>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -255,9 +258,7 @@ const char* SignalName(int signal) {
     }
 }
 
-void ReportRegistersAndStack(ReportLine& line, const greg_t* registers) {
-    const auto rsp = static_cast<std::uint64_t>(registers[REG_RSP]);
-    auto rbp = static_cast<std::uint64_t>(registers[REG_RBP]);
+void ReportRegisters(ReportLine& line, const greg_t* registers) {
     static constexpr struct {
         const char* name;
         int index;
@@ -268,6 +269,9 @@ void ReportRegistersAndStack(ReportLine& line, const greg_t* registers) {
         for (std::size_t column = index; column < index + 4; ++column) line.Text(" ").Text(Registers[column].name).Text(" ").Hex(static_cast<std::uint64_t>(registers[Registers[column].index]), 16);
         line.Write();
     }
+}
+
+void ReportStack(ReportLine& line, std::uint64_t rsp, std::uint64_t rbp) {
     line.Text("  frame chain from rbp:").Write();
     for (int depth = 1; depth <= FrameLimit && rbp != 0 && rbp % 8 == 0; ++depth) {
         std::uint64_t next = 0;
@@ -319,7 +323,8 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
             else if (trap[1] == 0x41) line.Text("  guest assert/break (int 0x41)").Write();
         }
     }
-    ReportRegistersAndStack(line, registers);
+    ReportRegisters(line, registers);
+    ReportStack(line, static_cast<std::uint64_t>(registers[REG_RSP]), static_cast<std::uint64_t>(registers[REG_RBP]));
 }
 
 void ReportCallTrace() {
@@ -662,6 +667,51 @@ const bool g_installed = [] {
     }
     StartHangWatchdog();
     return true;
+}();
+
+}
+
+namespace LibcCrashReport {
+
+void TerminateStack(const char* origin) noexcept {
+    if (g_reporting.exchange(true, std::memory_order_acq_rel)) return;
+    char name[16]{};
+    syscall(SYS_prctl, PR_GET_NAME, name, 0, 0, 0);
+    ReportLine line;
+    line.Text("[libc] terminate via ").Text(origin).Text(" in thread ").Text(name[0] ? name : "?").Text(" (tid ").Decimal(static_cast<std::uint64_t>(syscall(SYS_gettid))).Text(")").Write();
+    ucontext_t context;
+    if (getcontext(&context) == 0) {
+        ReadMappings();
+        if (g_mappingsTruncated) line.Text("  mappings truncated after ").Decimal(MappingCapacity).Text(" entries").Write();
+        const auto* registers = context.uc_mcontext.gregs;
+        ReportStack(line, static_cast<std::uint64_t>(registers[REG_RSP]), static_cast<std::uint64_t>(registers[REG_RBP]));
+    }
+    g_reporting.store(false, std::memory_order_release);
+}
+
+}
+
+namespace {
+
+std::atomic<std::terminate_handler> g_nativeTerminate{nullptr};
+
+[[noreturn]] void TerminateFromLibstdcxx() noexcept {
+    LibcCrashReport::TerminateStack("host libstdc++");
+    if (const auto handler = g_nativeTerminate.load(std::memory_order_acquire)) handler();
+    std::abort();
+}
+
+[[maybe_unused]] const bool g_nativeTerminateInstalled = [] {
+    void* library = dlopen("libstdc++.so.6", RTLD_NOW | RTLD_NOLOAD);
+    if (library == nullptr) return false;
+    const auto get = reinterpret_cast<std::terminate_handler (*)()>(dlsym(library, "_ZSt13get_terminatev"));
+    const auto set = reinterpret_cast<std::terminate_handler (*)(std::terminate_handler)>(dlsym(library, "_ZSt13set_terminatePFvvE"));
+    if (get != nullptr && set != nullptr) {
+        g_nativeTerminate.store(get(), std::memory_order_release);
+        g_nativeTerminate.store(set(TerminateFromLibstdcxx), std::memory_order_release);
+    }
+    dlclose(library);
+    return get != nullptr && set != nullptr;
 }();
 
 }

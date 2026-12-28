@@ -1,4 +1,5 @@
 import os
+import platform
 import signal
 import subprocess
 import sys
@@ -18,6 +19,9 @@ cases = [
     ("foreign", "terminate called without an active exception\n"),
     ("foreign-handler", "foreign-handler-invoked\n"),
 ]
+stack_report = sys.platform == "linux" and platform.machine() == "x86_64"
+if stack_report:
+    cases.append(("host", "terminate called without an active exception\n"))
 
 for mode, expected in cases:
     kwargs = {"preexec_fn": disable_core} if os.name == "posix" else {}
@@ -27,5 +31,11 @@ for mode, expected in cases:
         raise AssertionError(f"{mode}: expected abort ({expected_exit}), got {result.returncode}\n{result.stderr}")
     if expected not in result.stderr:
         raise AssertionError(f"{mode}: missing expected stderr {expected!r}\n{result.stderr}")
+    if stack_report:
+        origin = "host libstdc++" if mode == "host" else "guest ABI"
+        if f"terminate via {origin} in thread terminate-test (tid " not in result.stderr:
+            raise AssertionError(f"{mode}: no terminate origin or thread name\n{result.stderr}")
+        if "libc_cxa_call_terminate_tests+0x" not in result.stderr:
+            raise AssertionError(f"{mode}: no stack address from the caller\n{result.stderr}")
 
 print(f"{len(cases)} __cxa_call_terminate cases verified; all children aborted")
