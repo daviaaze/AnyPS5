@@ -467,11 +467,11 @@ constexpr std::uint32_t NoDrawLocation = 0x280u;
 
 bool CanLowerDrawBase(const Pm4::DrawParameters& draw, const VulkanDevice& device) {
     static const bool enabled = std::getenv("APS5_NO_BASE_VERTEX_BUILTIN") == nullptr;
-    if (!enabled || !draw.indirect || draw.indexed) return false;
+    if (!enabled || !draw.indirect) return false;
     const auto& args = *draw.indirect;
     if (args.baseVertexLocation == args.startInstanceLocation ||
         (args.drawIndexEnabled && args.drawIndexLocation != NoDrawLocation) ||
-        args.indxOffset != 0u) return false;
+        (draw.indexed ? !args.indexLimitKnown : args.indxOffset != 0u)) return false;
     const auto support = device.DrawIndirectSupport();
     if ((args.startInstanceLocation != NoDrawLocation && !support.firstInstance) ||
         (args.countIndirect && (!support.count || (args.count > 1u && !support.multi)))) return false;
@@ -846,6 +846,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         tail.unprovenIndirectWords |= indirect.baseVertexSgpr >= 0 && indirect.baseVertexSgpr == indirect.startInstanceSgpr;
         tail.lowerDrawBase = canLowerDrawBase && vertexPath && !graphics.quadList && !tail.unprovenIndirectWords &&
             (indirect.baseVertexSgpr >= 0 || indirect.startInstanceSgpr >= 0);
+        indirect.indexLimitOnCpu = tail.lowerDrawBase && drawParameters.indexed;
         tail.resolvedParameters = drawParameters;
     }
     if (DrawFinisher::Busy()) {

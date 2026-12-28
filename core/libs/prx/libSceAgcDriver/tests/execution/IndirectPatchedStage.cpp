@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
 #include "../WatchedBlock.hpp"
@@ -10,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
@@ -185,7 +187,14 @@ void IndexedDrawsRespectTheBufferSize(std::byte* block) {
             Append(commands, 0x13, {limit});
         }
         Append(commands, indexed ? 0x25 : 0x24, {0, BaseVertexLocation, 0, indexed ? 0u : 2u});
+        const auto before = AgcDriver::Graphics::IndirectDrawCounts();
         const auto pixels = Capture(commands);
+        if (indexed && firstIndex == 0 && std::getenv("APS5_NO_BASE_VERTEX_BUILTIN") == nullptr) {
+            using Path = AgcDriver::Graphics::IndirectDrawPath;
+            const auto after = AgcDriver::Graphics::IndirectDrawCounts();
+            const auto used = [&](Path path) { return after[static_cast<std::size_t>(path)] != before[static_cast<std::size_t>(path)]; };
+            Require(after != before && !used(Path::NotFolded) && !used(Path::Gpu), "the indexed record did not take the bounded lowered route");
+        }
         std::array<std::uint32_t, 3> produced{};
         AgcDriver::GuestMemory::Read(records, std::as_writable_bytes(std::span(produced)), 4);
         Require(produced == std::array<std::uint32_t, 3>{3, 1, firstIndex}, "the GPU did not write the requested indirect record");
@@ -198,6 +207,38 @@ void IndexedDrawsRespectTheBufferSize(std::byte* block) {
     if (Covered(capture(true, limit)) != 0) failures += "a firstIndex at INDEX_BUFFER_SIZE painted a triangle\n";
     if (Covered(capture(true, 2 * limit)) != 0) failures += "a firstIndex past INDEX_BUFFER_SIZE painted a triangle\n";
     Require(failures.empty(), failures);
+
+    const auto secondBase = indexAddress + 64;
+    const std::array<std::uint16_t, 3> degenerate{};
+    std::memcpy(block + 64, degenerate.data(), sizeof(degenerate));
+    const auto indexState = [&](auto& commands, std::uint64_t base, std::uint32_t size) {
+        Append(commands, 0x2a, {0});
+        Append(commands, 0x26, {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u)});
+        Append(commands, 0x13, {size});
+    };
+    auto changed = DrawCommands(records);
+    Append(changed, 0x76, {BaseVertexLocation, Clipped});
+    ProduceRecord(changed, records, 0);
+    indexState(changed, indexAddress, 2);
+    Append(changed, 0x25, {0, BaseVertexLocation, 0, 0});
+    indexState(changed, secondBase, 3);
+    Append(changed, 0x25, {0, BaseVertexLocation, 0, 0});
+    Require(Covered(Capture(changed)) == 0, "two draws with different INDEX_BASE and INDEX_BUFFER_SIZE reused the wrong index state");
+
+    const auto countAddress = records + 64;
+    const auto countDraw = [&](std::uint32_t count, std::uint32_t secondFirstIndex) {
+        const std::array<std::uint32_t, 15> arguments{3, 1, limit, 0, 0, 3, 1, secondFirstIndex, 0, 0, 3, 1, 0, 0, 0};
+        std::memcpy(record, arguments.data(), sizeof(arguments));
+        std::memcpy(record + 64, &count, sizeof(count));
+        auto commands = DrawCommands(records);
+        Append(commands, 0x76, {BaseVertexLocation, Clipped});
+        indexState(commands, indexAddress, limit);
+        Append(commands, 0x38, {0, BaseVertexLocation, 0, 1u << 30u, 2, static_cast<std::uint32_t>(countAddress), static_cast<std::uint32_t>(countAddress >> 32u), 20, 0});
+        return Capture(commands);
+    };
+    Require(Covered(countDraw(1, 0)) == 0, "count-indirect drew a clipped member or a member beyond the count");
+    Require(countDraw(2, 0) == visible, "count-indirect did not draw the in-bounds member");
+    Require(Covered(countDraw(3, limit)) == 0, "count-indirect drew beyond the packet maximum");
 }
 
 }

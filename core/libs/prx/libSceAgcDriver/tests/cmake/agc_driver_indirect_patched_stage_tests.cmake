@@ -17,7 +17,7 @@ if(BUILD_TESTING)
         set(name agc_driver_indirect_patched_stage_${mode})
         add_test(NAME ${name} COMMAND agc_driver_indirect_patched_stage_tests --indexed-bounds)
         set_tests_properties(${name} PROPERTIES
-            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_DRAW_INPUTS_IN_PLACE=1;APS5_NO_SETTLED_INDIRECT_READ=1"
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_DRAW_INPUTS_IN_PLACE=1;APS5_NO_SETTLED_INDIRECT_READ=1;APS5_PROFILE_DRAW=1"
             SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
         if(mode STREQUAL "indexed_bounds_cpu")
             set_property(TEST ${name} APPEND PROPERTY ENVIRONMENT "APS5_NO_BASE_VERTEX_BUILTIN=1")
