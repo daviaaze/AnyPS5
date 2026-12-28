@@ -69,7 +69,7 @@ CpuMask FirstCpu(const CpuMask& cpus) {
 }
 
 Partition PlaceThreads(Mode mode, const CpuMask& driver, const CpuMask& guest, const Topology& topology) {
-    Partition result{mode, driver, guest, driver, driver, driver};
+    Partition result{mode, driver, guest, driver, driver, driver, guest};
     if (mode != Mode::Pin) return result;
     std::vector<CpuMask> primaries;
     for (const auto& core : topology.cores) {
@@ -141,17 +141,17 @@ Partition Disable(const char* reason) {
     return {};
 }
 
-bool SetDefaultAttributes(const CpuMask& guest) {
+bool SetDefaultAttributes(const CpuMask& mask) {
 #ifdef __GLIBC__
     pthread_attr_t attributes;
     if (pthread_getattr_default_np(&attributes) != 0) return false;
-    const auto cpus = NativeMask(guest);
+    const auto cpus = NativeMask(mask);
     const bool applied = pthread_attr_setaffinity_np(&attributes, sizeof(cpus), &cpus) == 0 &&
                          pthread_setattr_default_np(&attributes) == 0;
     pthread_attr_destroy(&attributes);
     return applied;
 #else
-    static_cast<void>(guest);
+    static_cast<void>(mask);
     return false;
 #endif
 }
@@ -184,24 +184,28 @@ Partition Initialize() {
 
     const auto* driverText = std::getenv("APS5_DRIVER_CPUS");
     const auto* guestText = std::getenv("APS5_GUEST_CPUS");
+    const auto* helperText = std::getenv("APS5_HELPER_CPUS");
     const auto driver = driverText ? ParseCpuList(driverText) : std::nullopt;
     const auto guest = guestText ? ParseCpuList(guestText) : std::nullopt;
-    if ((driverText && !driver) || (guestText && !guest)) return Disable("invalid CPU list");
+    const auto helper = helperText ? ParseCpuList(helperText) : std::nullopt;
+    if ((driverText && !driver) || (guestText && !guest) || (helperText && !helper)) return Disable("invalid CPU list");
 
     const auto allowed = Allowed(getpid());
     if (allowed.none()) return Disable("cannot read launch affinity");
+    if (helper && (*helper & ~allowed).any()) return Disable("APS5_HELPER_CPUS is outside the launch affinity");
     const auto topology = ReadTopology("/sys/devices/system/cpu", allowed);
-    const auto result = Select(topology, mode, driver, guest);
+    auto result = Select(topology, mode, driver, guest);
     if (!result) return Disable("no valid split of launch CPUs");
+    if (helper) result->helper = *helper;
     const auto closeTasks = [](DIR* tasks) { closedir(tasks); };
     const std::unique_ptr<DIR, decltype(closeTasks)> tasks(opendir("/proc/self/task"), closeTasks);
     if (!tasks) return Disable("cannot enumerate existing threads");
-    if (!SetDefaultAttributes(result->guest)) return Disable("cannot set default pthread affinity");
+    if (!SetDefaultAttributes(result->helper)) return Disable("cannot set default pthread affinity");
     const unsigned failures = MoveExistingThreads(tasks.get(), result->guest);
-    std::fprintf(stderr, "[cpu-partition] mode=%s driver=%s guest=%s queue=%s committer=%s other-driver=%s existing-move-failures=%u\n",
+    std::fprintf(stderr, "[cpu-partition] mode=%s driver=%s guest=%s queue=%s committer=%s other-driver=%s helper=%s existing-move-failures=%u\n",
                  ModeName(result->mode), FormatCpuList(result->driver).c_str(), FormatCpuList(result->guest).c_str(),
                  FormatCpuList(result->worker).c_str(), FormatCpuList(result->committer).c_str(),
-                 FormatCpuList(result->otherDriver).c_str(), failures);
+                 FormatCpuList(result->otherDriver).c_str(), FormatCpuList(result->helper).c_str(), failures);
     return *result;
 }
 

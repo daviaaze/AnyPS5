@@ -456,7 +456,27 @@ void Driver::execute(Submission& submission) {
             }
         }
         timing.Mark("pipeline_prepare");
-        if (pipelined && DrawPipeline::Queue0().Busy() && !keepsDrawPipeline(packet, header, opcode)) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, header == FlipPacketHeader ? 0xffu : opcode, packetDrainSite(packet, header, opcode));
+        if (pipelined && DrawPipeline::Queue0().Busy() && !keepsDrawPipeline(packet, header, opcode)) {
+            bool bypass = false;
+            if ((opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && packet.size() >= 5) {
+                static const bool heldWaitBypass = std::getenv("APS5_NO_HELD_WAIT_DRAIN_BYPASS") == nullptr;
+                const bool canBypass = heldWaitBypass && orderedWaits && !predicated && !submission.flips.contains(cursor) && !DrawFinisher::Busy();
+                const bool held = canBypass && submission.heldAtSubmit.contains(cursor);
+                if (held) {
+                    const auto bytes = Pm4::WaitAwaitedBytes(packet);
+                    const auto address = (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
+                    bypass = !DrawPipeline::Queue0().Overlaps(address, bytes);
+                }
+                if (profilePackets) {
+                    auto& waits = waitOutcomes();
+                    if (bypass) ++waits.heldDrainBypassed;
+                    else if (!canBypass) ++waits.heldDrainExcluded;
+                    else if (!held) ++waits.heldDrainNoProof;
+                    else ++waits.heldDrainOverlap;
+                }
+            }
+            if (!bypass) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, header == FlipPacketHeader ? 0xffu : opcode, packetDrainSite(packet, header, opcode));
+        }
         if (pipelined && predicated && !queue.predication.snapshot && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(queue.predication.address, Pm4::PredicationBytes(queue.predication))) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode, "predication");
         timing.Mark("pipeline_drain");
         std::shared_lock deviceUse(deviceReplacement, std::defer_lock);

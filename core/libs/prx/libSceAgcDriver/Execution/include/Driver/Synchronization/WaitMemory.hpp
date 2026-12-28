@@ -45,6 +45,7 @@ struct PollStats {
 struct WaitOutcomes {
     std::uint64_t atEntry = 0, fromRecorder = 0, fromRecorderSameQueue = 0, fromRecorderPolling = 0, polled = 0, timedOut = 0, pollSubmits = 0, pollReaps = 0;
     std::uint64_t fromRecorderUnlocked = 0, entriesUnlocked = 0, entryTriesFailed = 0, fromRecorderLate = 0, lateRefusedCpuStore = 0;
+    std::uint64_t heldDrainBypassed = 0, heldDrainExcluded = 0, heldDrainNoProof = 0, heldDrainOverlap = 0;
 };
 
 struct EpochBumps {
