@@ -10275,11 +10275,8 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     std::array<std::uint64_t, 3> stamp{};
     bool stamped = false;
     const auto keep = [&](DrawBindings::Snapshot snapshot) {
-        if (result == nullptr) {
-            result = std::make_shared<DrawBindings>();
-            result->snapshots.reserve(allocations.size());
-        }
-        result->snapshots.push_back(std::move(snapshot));
+        if (result == nullptr) result = std::make_shared<DrawBindings>();
+        result->snapshots.Push(std::move(snapshot), allocations.size());
     };
     const auto toldInData = [&](const MovedBuffer& entry, std::size_t data) {
         const auto& element = allocations[entry.allocation];

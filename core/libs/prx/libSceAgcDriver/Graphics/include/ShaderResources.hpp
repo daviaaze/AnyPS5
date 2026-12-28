@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
@@ -371,7 +372,36 @@ public:
         VkDescriptorSetLayout fragmentLayout = VK_NULL_HANDLE;
         DescriptorCache::SetAllocation fragmentAllocation;
         DescriptorCache::SetAllocation allocation;
-        std::vector<Snapshot> snapshots;
+        class SnapshotList {
+        public:
+            void Push(Snapshot snapshot, std::size_t capacity) {
+                if (std::holds_alternative<std::monostate>(storage)) {
+                    storage.emplace<Snapshot>(std::move(snapshot));
+                } else if (auto* single = std::get_if<Snapshot>(&storage)) {
+                    std::vector<Snapshot> items;
+                    items.reserve(capacity);
+                    items.push_back(std::move(*single));
+                    items.push_back(std::move(snapshot));
+                    storage.emplace<std::vector<Snapshot>>(std::move(items));
+                } else {
+                    std::get<std::vector<Snapshot>>(storage).push_back(std::move(snapshot));
+                }
+            }
+            auto begin() const { return view().begin(); }
+            auto end() const { return view().end(); }
+            bool empty() const { return view().empty(); }
+            std::size_t size() const { return view().size(); }
+            const Snapshot& front() const { return view().front(); }
+            const Snapshot& operator[](std::size_t index) const { return view()[index]; }
+
+        private:
+            std::span<const Snapshot> view() const {
+                if (const auto* single = std::get_if<Snapshot>(&storage)) return {single, 1};
+                if (const auto* items = std::get_if<std::vector<Snapshot>>(&storage)) return *items;
+                return {};
+            }
+            std::variant<std::monostate, Snapshot, std::vector<Snapshot>> storage;
+        } snapshots;
         ~DrawBindings();
     };
     struct MovedBuffer {
