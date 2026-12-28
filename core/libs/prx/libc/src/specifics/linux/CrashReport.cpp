@@ -560,7 +560,8 @@ void ReportAllThreads() {
                 line.Text("  rip ");
                 DescribeAddress(line, static_cast<std::uint64_t>(g_hangRegisters[REG_RIP]));
                 line.Write();
-                ReportRegistersAndStack(line, g_hangRegisters);
+                ReportRegisters(line, g_hangRegisters);
+                ReportStack(line, static_cast<std::uint64_t>(g_hangRegisters[REG_RSP]), static_cast<std::uint64_t>(g_hangRegisters[REG_RBP]));
             }
             g_hangState.store(HangIdle, std::memory_order_release);
         }
