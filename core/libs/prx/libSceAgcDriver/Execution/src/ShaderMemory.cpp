@@ -18,6 +18,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -565,6 +566,114 @@ CaptureProfile& CaptureTotals() {
     return profile;
 }
 
+enum class CapturePhase : std::size_t { SuppliedSpill, BulkPageRead, ScalarRead, PendingCheck, Count };
+enum class CaptureSync : std::size_t { None, PendingDescriptor, PendingPage, StorageFlush, LabelPublish, ImageView, Other, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(CapturePhase::Count)> CapturePhaseNames{
+    "supplied_spill", "bulk_page_read", "scalar_read", "pending_write_check"};
+constexpr std::array<const char*, static_cast<std::size_t>(CaptureSync::Count)> CaptureSyncNames{
+    "none", "pending_descriptor_write", "pending_page", "storage_flush", "label_publish", "image_view", "other"};
+
+struct CaptureTimeCount {
+    std::uint64_t ns = 0;
+    std::uint64_t calls = 0;
+};
+
+struct CaptureProbe {
+    using Clock = std::chrono::steady_clock;
+    inline static thread_local CaptureProbe* active = nullptr;
+    std::array<CaptureTimeCount, CapturePhaseNames.size()> phases{};
+    std::uint64_t words = 0;
+    CaptureSync first = CaptureSync::None;
+    Clock::time_point started;
+    Clock::time_point firstPoint;
+    CaptureProbe* previous = nullptr;
+
+    CaptureProbe() {
+        started = Clock::now();
+        previous = std::exchange(active, this);
+    }
+
+    ~CaptureProbe() {
+        active = previous;
+    }
+
+    static void Mark(CaptureSync reason) {
+        if (auto* probe = active; probe != nullptr && probe->first == CaptureSync::None) {
+            probe->first = reason;
+            probe->firstPoint = Clock::now();
+        }
+    }
+
+    void Finish(unsigned kind) const {
+        const auto now = Clock::now();
+        struct Outcome {
+            CaptureTimeCount total;
+            std::uint64_t words = 0;
+            std::uint64_t prefixNs = 0;
+        };
+        struct Totals {
+            std::array<CaptureTimeCount, CapturePhaseNames.size()> phases{};
+            std::array<Outcome, CaptureSyncNames.size()> outcomes{};
+            Clock::time_point next = Clock::now() + std::chrono::seconds(10);
+        };
+        static thread_local std::map<std::pair<std::uint32_t, unsigned>, Totals>* profiles = nullptr;
+        const auto queue = GuestMemory::CurrentPacket().queue;
+        auto& totals = ShaderRecompiler::ThreadOwned(profiles)[{queue, kind}];
+        for (std::size_t index = 0; index < phases.size(); ++index) {
+            totals.phases[index].ns += phases[index].ns;
+            totals.phases[index].calls += phases[index].calls;
+        }
+        if (queue != 0 && kind != 0) {
+            auto& outcome = totals.outcomes[static_cast<std::size_t>(first)];
+            ++outcome.total.calls;
+            outcome.total.ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count());
+            outcome.words += words;
+            if (first != CaptureSync::None) outcome.prefixNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(firstPoint - started).count());
+        }
+        if (now < totals.next) return;
+        totals.next = now + std::chrono::seconds(10);
+        constexpr std::array kinds{"other", "direct_single", "indirect_single", "direct_group", "indirect_group"};
+        std::string text;
+        for (std::size_t index = 0; index < phases.size(); ++index) {
+            const auto& phase = totals.phases[index];
+            text += " " + std::string(CapturePhaseNames[index]) + "=" + std::to_string(phase.ns / 1e6) + "ms/" + std::to_string(phase.calls);
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[capture] queue 0x%x %s thread phase totals (inclusive ms/calls):%s\n", queue, kinds[kind], text.c_str());
+        if (queue == 0 || kind == 0) return;
+        text.clear();
+        for (std::size_t index = 0; index < totals.outcomes.size(); ++index) {
+            const auto& outcome = totals.outcomes[index];
+            text += " " + std::string(CaptureSyncNames[index]) + "=" + std::to_string(outcome.total.calls) + "/" + std::to_string(outcome.total.ns / 1e6) + "ms/" + std::to_string(outcome.words) + "/" + std::to_string(outcome.prefixNs / 1e6) + "ms";
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[capture] queue 0x%x %s first sync-capable path (captures/total ms/word reads/prefix ms):%s\n", queue, kinds[kind], text.c_str());
+    }
+};
+
+struct CapturePhaseTimer {
+    CaptureProbe* const probe = CaptureProbe::active;
+    CapturePhase phase;
+    CaptureProbe::Clock::time_point started;
+
+    explicit CapturePhaseTimer(CapturePhase phase, std::uint64_t words = 0) : phase(phase) {
+        if (probe == nullptr) return;
+        started = CaptureProbe::Clock::now();
+        probe->words += words;
+    }
+
+    ~CapturePhaseTimer() {
+        if (probe == nullptr) return;
+        auto& total = probe->phases[static_cast<std::size_t>(phase)];
+        total.ns += NanosecondsSince(started);
+        ++total.calls;
+    }
+};
+
+ShaderMemory::PendingWrite TimedPendingCheck(ShaderMemory::PendingWriteQuery query, std::uint64_t address, std::size_t bytes, std::span<std::byte> known, CaptureSync sync = CaptureSync::None) {
+    const CapturePhaseTimer timer(CapturePhase::PendingCheck);
+    if (sync != CaptureSync::None) CaptureProbe::Mark(sync);
+    return query(address, bytes, known);
+}
+
 bool BranchesSkipPendingWords() {
     static const bool skip = std::getenv("APS5_WAIT_PENDING_BRANCHES") == nullptr;
     return skip;
@@ -746,13 +855,26 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
     // A page is either mapped whole or read word by word where the guest mapped less than a page,
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
-        if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels) && GuestMemory::RecordQueuedWrites(base, PageBytes)) queuedWritesRecorded = true;
-        if (WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None) {
+        if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels)) {
+            auto* const probe = CaptureProbe::active;
+            const bool first = probe != nullptr && probe->first == CaptureSync::None;
+            const auto before = first ? CaptureProbe::Clock::now() : CaptureProbe::Clock::time_point{};
+            if (GuestMemory::RecordQueuedWrites(base, PageBytes)) {
+                queuedWritesRecorded = true;
+                if (first) {
+                    probe->first = CaptureSync::LabelPublish;
+                    probe->firstPoint = before;
+                }
+            }
+        }
+        if (WordwisePages() && pendingSpan != nullptr && TimedPendingCheck(pendingSpan, base, PageBytes, {}, spanQuery ? CaptureSync::None : CaptureSync::PendingPage) != PendingWrite::None) {
             page.wordwise = true;
             ++CaptureTotals().pagesWordwise;
             return;
         }
+        const CapturePhaseTimer phase(CapturePhase::BulkPageRead);
         const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        CaptureProbe::Mark(CaptureSync::PendingPage);
         GuestMemory::GuardRead(base, PageBytes);
         GuestMemory::FlushGpuWrites(base, PageBytes);
         if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
@@ -766,6 +888,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
 }
 
 bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool suppliedRangeSpilled) {
+    const CapturePhaseTimer phase(CapturePhase::ScalarRead, 1);
     auto& self = *this;
     if (address % sizeof(*value) != 0 || address > std::numeric_limits<std::uint64_t>::max() - sizeof(*value)) {
         throw std::runtime_error("AGC driver: invalid shader memory read address");
@@ -800,9 +923,9 @@ bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool su
     };
     const auto checkSpanBytes = std::max<std::size_t>(self.descriptorSpanBytes, sizeof(*value));
     if (page.wordwise && page.valid.Test(index) && !page.kept.Test(index) &&
-        (self.forceSync != 0u ? self.pendingSpan(address, checkSpanBytes, {}) != PendingWrite::None
-                              : (spanInvalidatesCache(self.pendingSpan(address, checkSpanBytes, {})) ||
-                                 (checkSpanBytes > sizeof(*value) && spanInvalidatesCache(self.pendingSpan(address, sizeof(*value), {})))))) {
+        (self.forceSync != 0u ? TimedPendingCheck(self.pendingSpan, address, checkSpanBytes, {}) != PendingWrite::None
+                              : (spanInvalidatesCache(TimedPendingCheck(self.pendingSpan, address, checkSpanBytes, {})) ||
+                                 (checkSpanBytes > sizeof(*value) && spanInvalidatesCache(TimedPendingCheck(self.pendingSpan, address, sizeof(*value), {})))))) {
         page.valid.Clear(index);
         page.raw.Clear(index);
     }
@@ -812,19 +935,19 @@ bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool su
         bool forcedRaw = false;
         if (page.wordwise) {
             if (self.descriptorSpanBytes > sizeof(word) &&
-                (self.forceSync != 0u ? self.pendingSpan(address, self.descriptorSpanBytes, {}) != PendingWrite::None
-                                      : spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {})))) {
+                (self.forceSync != 0u ? TimedPendingCheck(self.pendingSpan, address, self.descriptorSpanBytes, {}) != PendingWrite::None
+                                      : spanNeedsSync(TimedPendingCheck(self.pendingSpan, address, self.descriptorSpanBytes, {})))) {
                 std::vector<std::byte> span(self.descriptorSpanBytes);
-                const auto spanPolicy = self.forceSync == 0u && self.pendingWrite != nullptr ? self.pendingWrite(address, span.size(), span) : PendingWrite::Sync;
+                const auto spanPolicy = self.forceSync == 0u && self.pendingWrite != nullptr ? TimedPendingCheck(self.pendingWrite, address, span.size(), span, CaptureSync::PendingDescriptor) : PendingWrite::Sync;
                 if ((spanPolicy == PendingWrite::KnownValue || spanPolicy == PendingWrite::VerifyKnownValue) && GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(word))) {
                     policy = spanPolicy;
                     std::memcpy(&word, span.data(), sizeof(word));
                 } else {
                     policy = PendingWrite::Sync;
-                    forcedRaw = self.forceSync != 0u && !spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {}));
+                    forcedRaw = self.forceSync != 0u && !spanNeedsSync(TimedPendingCheck(self.pendingSpan, address, self.descriptorSpanBytes, {}));
                 }
             } else {
-                policy = self.pendingWrite(address, sizeof(word), std::as_writable_bytes(std::span(&word, 1)));
+                policy = TimedPendingCheck(self.pendingWrite, address, sizeof(word), std::as_writable_bytes(std::span(&word, 1)), CaptureSync::PendingDescriptor);
                 if (self.forceSync != 0u && policy != PendingWrite::None) {
                     forcedRaw = !spanNeedsSync(policy);
                     policy = PendingWrite::Sync;
@@ -847,6 +970,7 @@ bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool su
             if (policy == PendingWrite::VerifyKnownValue) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();
+                CaptureProbe::Mark(CaptureSync::PendingDescriptor);
                 GuestMemory::Read(address, std::as_writable_bytes(std::span(&verifiedWord, 1)), alignof(std::uint32_t));
                 ++CaptureTotals().wordsKnownVerified;
                 if (verifiedWord != word) ++CaptureTotals().wordsKnownMismatches;
@@ -855,6 +979,7 @@ bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool su
                 word = verifiedWord;
             }
         } else if (policy == PendingWrite::Raw || policy == PendingWrite::VerifyRaw) {
+            CaptureProbe::Mark(CaptureSync::Other);
             GuestMemory::GuardRead(address, sizeof(word));
             std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
             ++CaptureTotals().wordsRaw;
@@ -880,8 +1005,10 @@ bool ShaderMemory::readWord(std::uint64_t address, std::uint32_t* value, bool su
             const auto waitsBefore = page.wordwise ? hookWaits() : 0;
             const auto started = page.wordwise ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (page.wordwise && policy == PendingWrite::Sync && self.descriptorSpanBytes > sizeof(word)) {
+                CaptureProbe::Mark(CaptureSync::PendingDescriptor);
                 GuestMemory::FlushGpuWrites(address, self.descriptorSpanBytes);
             }
+            CaptureProbe::Mark(page.wordwise && policy == PendingWrite::Sync ? CaptureSync::PendingDescriptor : CaptureSync::Other);
             GuestMemory::Read(address, std::as_writable_bytes(std::span(&word, 1)), alignof(std::uint32_t));
             if (page.wordwise) {
                 const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
@@ -928,6 +1055,7 @@ bool ShaderMemory::pagesCurrent() {
 
 bool ShaderMemory::snapshotCurrent(void* context, std::span<const ShaderRecompiler::RegisteredImageView> views) {
     const bool pages = static_cast<ShaderMemory*>(context)->pagesCurrent();
+    if (pages && !views.empty()) CaptureProbe::Mark(CaptureSync::ImageView);
     return pages && DriverDetail::CaptureRegisteredViewsCurrent(views);
 }
 
@@ -989,6 +1117,7 @@ bool ShaderMemory::invalidateChangedRawPages() {
             if (!existing->raw.Test(index)) continue;
             const auto address = pageBase + index * sizeof(std::uint32_t);
             std::uint32_t word = 0;
+            CaptureProbe::Mark(CaptureSync::Other);
             GuestMemory::GuardRead(address, sizeof(word));
             std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
             changed = word != existing->words[index];
@@ -1050,12 +1179,14 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                     }
                     auto last = first + BlockWords;
                     while (last < end && !page->valid.TestBlock(last)) last += BlockWords;
+                    const CapturePhaseTimer phase(CapturePhase::BulkPageRead);
                     GuestMemory::CopyGuestBytes(&page->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), (last - first) * sizeof(std::uint32_t));
                     page->valid.SetRun(first, last - first);
                     first = last;
                 }
             }
             if (page != nullptr && (page->lazy || (!page->wordwise && page->valid.All()))) {
+                const CapturePhaseTimer phase(CapturePhase::BulkPageRead, words);
                 std::memcpy(values, page->words.data() + index, bytes);
                 page->read.SetRun(index, words);
                 page->recent.SetRun(index, words);
@@ -1131,7 +1262,7 @@ bool ShaderMemory::accessible(void* context, std::uint64_t address, std::uint64_
 bool ShaderMemory::pending(void* context, std::uint64_t address, std::uint64_t bytes) {
     const auto& self = *static_cast<const ShaderMemory*>(context);
     if (self.pendingSpan == nullptr || bytes == 0) return false;
-    const auto policy = self.pendingSpan(address, static_cast<std::size_t>(bytes), {});
+    const auto policy = TimedPendingCheck(self.pendingSpan, address, static_cast<std::size_t>(bytes), {}, self.spanQuery ? CaptureSync::None : CaptureSync::PendingDescriptor);
     return policy == PendingWrite::Sync || policy == PendingWrite::VerifyRaw || policy == PendingWrite::VerifyKnownValue;
 }
 
@@ -1141,11 +1272,12 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
     const auto fetched = self.pageAtOrAfter(address & ~static_cast<std::uint64_t>(PageBytes - 1));
     const bool anyFetched = fetched != self.pages.size() && self.pages[fetched].first < address + bytes;
     if (anyFetched && !self.spanQuery) return {};
+    CaptureProbe::Mark(CaptureSync::StorageFlush);
     GuestMemory::FlushGpuWrites(address, static_cast<std::size_t>(bytes));
     const auto layout = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes));
     if (generation == 0) return {};
-    if (self.pendingSpan != nullptr && self.pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return {};
+    if (self.pendingSpan != nullptr && TimedPendingCheck(self.pendingSpan, address, static_cast<std::size_t>(bytes), {}, self.spanQuery ? CaptureSync::None : CaptureSync::PendingDescriptor) != PendingWrite::None) return {};
     if (anyFetched) {
         std::array<std::uint32_t, PageWords> current{};
         for (auto index = fetched; index < self.pages.size() && self.pages[index].first < address + bytes; ++index) {
@@ -1162,7 +1294,8 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
 bool ShaderMemory::Vouched(PendingWriteQuery pending, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp, bool uncached) {
     CaptureTotals().vouchCalls.fetch_add(1, std::memory_order_relaxed);
     if (stamp.generation == 0 || bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || stamp.layout != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return false;
-    if (pending != nullptr && pending(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return false;
+    if (pending != nullptr && TimedPendingCheck(pending, address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return false;
+    CaptureProbe::Mark(CaptureSync::StorageFlush);
     GuestMemory::FlushGpuWrites(address, static_cast<std::size_t>(bytes));
     if ((uncached ? GuestMemory::CollectWritesUncached(address, static_cast<std::size_t>(bytes)) : GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes))) == 0) return false;
     return GuestMemory::UnchangedSince(address, static_cast<std::size_t>(bytes), stamp.generation);
@@ -1221,6 +1354,7 @@ void ShaderMemory::spill(std::size_t index) {
 }
 
 void ShaderMemory::spillTouching(std::uint64_t begin, std::uint64_t end) {
+    const CapturePhaseTimer phase(CapturePhase::SuppliedSpill);
     for (std::size_t index = supplied.size(); index-- > 0;) {
         const auto& entry = supplied[index];
         if (entry.begin < end && begin < entry.end && RunsTouch(entry.words->runs, begin, end)) spill(index);
@@ -1326,6 +1460,14 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::Capture(c
 }
 
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
+    if (!CaptureProfiled()) return captureWithRetry(request, handle, invocation);
+    const CaptureProbe probe;
+    auto result = captureWithRetry(request, handle, invocation);
+    probe.Finish(dispatchCaptureKind);
+    return result;
+}
+
+std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWithRetry(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
     branchReadsRefused = 0;
     try {
         return capture(request, handle, invocation);
@@ -1364,17 +1506,26 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.unchangedSince = &unchangedSince;
     runtime.supplyWords = &supplyWords;
     runtime.descriptorScope = &descriptorScope;
-    runtime.normalizeImageView = &NormalizeImageView;
+    runtime.normalizeImageView = [](void* context, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity) {
+        if (((descriptor[3] >> 28u) & 0xfu) == 12u) CaptureProbe::Mark(CaptureSync::ImageView);
+        return NormalizeImageView(context, maxArrayLayers, descriptor, identity);
+    };
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     try {
         capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
     } catch (...) {
-        if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+        if (std::exchange(queuedWritesRecorded, false)) {
+            CaptureProbe::Mark(CaptureSync::LabelPublish);
+            GuestMemory::SubmitQueuedWrites();
+        }
         throw;
     }
-    if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+    if (std::exchange(queuedWritesRecorded, false)) {
+        CaptureProbe::Mark(CaptureSync::LabelPublish);
+        GuestMemory::SubmitQueuedWrites();
+    }
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
         totals.resolveNanoseconds += capture->sourceNanoseconds;

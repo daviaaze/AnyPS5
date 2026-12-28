@@ -885,6 +885,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
     } else if (!fromAhead) {
         shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
+        if (profile) shaderMemory->SetDispatchCaptureKind(indirectSource().arguments != 0, resolving);
 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
@@ -917,6 +918,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 request.context.memory = memory;
                 invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
                 shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
+                if (profile) shaderMemory->SetDispatchCaptureKind(indirectSource().arguments != 0, resolving);
                 capture = [&] {
                     const SampledReadScope sampling(evidenceReads);
                     return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);

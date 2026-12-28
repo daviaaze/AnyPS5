@@ -3367,6 +3367,37 @@ void addBuildPhase(ShaderResources::BuildPhase which, double ms) {
     ThreadBuilds().ms[static_cast<std::size_t>(which)] += ms;
 }
 
+enum class CompletePhase : std::size_t { ImageLookups, SamplerVariants, ImageTableResolution, GuestUploadCompletion, DescriptorAssembly, DescriptorPublication, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(CompletePhase::Count)> CompletePhaseNames{
+    "image_lookups", "sampler_variants", "image_table_resolution", "guest_upload_completion", "descriptor_assembly", "descriptor_publication"};
+
+struct CompleteProfile {
+    std::array<double, CompletePhaseNames.size()> ms{};
+    std::array<std::uint64_t, CompletePhaseNames.size()> calls{};
+    std::chrono::steady_clock::time_point nextReport = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
+    static CompleteProfile& Current() {
+        static thread_local std::unordered_map<std::uint32_t, CompleteProfile>* profiles = nullptr;
+        return ShaderRecompiler::ThreadOwned(profiles)[GuestMemory::CurrentPacket().queue];
+    }
+
+    void add(CompletePhase phase, std::chrono::steady_clock::duration elapsed) {
+        const auto index = static_cast<std::size_t>(phase);
+        ms[index] += std::chrono::duration<double, std::milli>(elapsed).count();
+        ++calls[index];
+    }
+
+    void report(std::chrono::steady_clock::time_point now) {
+        if (now < nextReport) return;
+        nextReport = now + std::chrono::seconds(10);
+        std::string totals;
+        for (std::size_t index = 0; index < CompletePhaseNames.size(); ++index) {
+            totals += " " + std::string(CompletePhaseNames[index]) + "=" + std::to_string(ms[index]) + "ms/" + std::to_string(calls[index]);
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[resources] Complete queue 0x%x thread totals (ms/calls):%s\n", GuestMemory::CurrentPacket().queue, totals.c_str());
+    }
+};
+
 // APS5_PROFILE_DRAW: guest buffer elements bound by descriptor (addGuestBuffer) and how many the
 // recompiler proved read-only, plus the pending-write notes their uses skipped (MarkGpuWrites),
 // printed as [buffers] every 10 s from MarkGpuWrites. Cumulative.
@@ -4403,7 +4434,18 @@ void ShaderResources::buildComplete() {
     BuildLookups lookups;
     Require(!completed, "cannot update a published descriptor heap");
     Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed after resource preparation");
-    const auto stageStart = BuildProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto* const completeProfile = BuildProfiled() ? &CompleteProfile::Current() : nullptr;
+    const auto stageStart = completeProfile != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto completeStart = stageStart;
+    const auto restartCompletePhase = [&] {
+        if (completeProfile != nullptr) completeStart = std::chrono::steady_clock::now();
+    };
+    const auto markCompletePhase = [&](CompletePhase which) {
+        if (completeProfile == nullptr) return;
+        const auto now = std::chrono::steady_clock::now();
+        completeProfile->add(which, now - completeStart);
+        completeStart = now;
+    };
     phaseStart = stageStart;
     try {
         // The lookups run in plan order: Revalidate walks the bindings the same way, and consecutive
@@ -4418,7 +4460,9 @@ void ShaderResources::buildComplete() {
         for (const auto& deferred : deferredImages) resolveImageBinding(*deferred.binding, bindings[deferred.index], std::span<const std::shared_ptr<Sampler>>(samplers).subspan(deferred.firstSampler, deferred.samplerCount));
         previousSampled = {};
         deferredImages.clear();
+        markCompletePhase(CompletePhase::ImageLookups);
         applySamplerVariants();
+        markCompletePhase(CompletePhase::SamplerVariants);
         // The records served their purpose: each holds the cache entry's objects as of stage A,
         // which would otherwise keep a replaced texture or an evicted storage image (and its device
         // memory) alive, outside the caches' budgets, for as long as this object is cached.
@@ -4426,11 +4470,15 @@ void ShaderResources::buildComplete() {
         imageRecords.shrink_to_fit();
         nextImageRecord = 0;
         Require(textures.size() == plannedSampledImages && storageTextures.size() == plannedStorageImages, "image lookups disagree with the descriptor plan");
+        restartCompletePhase();
         resolveImageTables();
+        markCompletePhase(CompletePhase::ImageTableResolution);
         Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed during resource materialization");
         timing.bindingsMs += phase(BuildPhase::Images);
+        restartCompletePhase();
         requireGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
+        markCompletePhase(CompletePhase::GuestUploadCompletion);
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
@@ -4438,6 +4486,11 @@ void ShaderResources::buildComplete() {
         finishImageTables();
         phase(BuildPhase::Bda);
         if (_set != VK_NULL_HANDLE || fragment.set != VK_NULL_HANDLE) {
+            restartCompletePhase();
+            const auto publishDescriptors = [&](std::span<const VkWriteDescriptorSet> descriptors) {
+                context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(descriptors.size()), descriptors.data(), 0, nullptr);
+                markCompletePhase(CompletePhase::DescriptorPublication);
+            };
             // One update call for the whole set: the info arrays are sized up front so every write's
             // pointer into them stays valid until the call.
             std::size_t bufferCount = 0;
@@ -4546,7 +4599,8 @@ void ShaderResources::buildComplete() {
                 writes.push_back(write);
             }
             if (keptWrites.empty()) {
-                context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+                markCompletePhase(CompletePhase::DescriptorAssembly);
+                publishDescriptors(writes);
             } else {
                 std::vector<VkWriteDescriptorSet> made;
                 made.reserve(writes.size());
@@ -4558,7 +4612,8 @@ void ShaderResources::buildComplete() {
                     }
                     made.push_back(writes[index]);
                 }
-                if (!made.empty()) context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(made.size()), made.data(), 0, nullptr);
+                markCompletePhase(CompletePhase::DescriptorAssembly);
+                if (!made.empty()) publishDescriptors(made);
             }
             for (auto& table : tableWrites) table.written = table.recorded;
         }
@@ -4577,8 +4632,10 @@ void ShaderResources::buildComplete() {
         timing.descriptorsMs += phase(BuildPhase::Descriptors);
         noteReusable();
         completed = true;
-        if (BuildProfiled()) {
-            timing.completeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stageStart).count();
+        if (completeProfile != nullptr) {
+            const auto now = std::chrono::steady_clock::now();
+            timing.completeMs = std::chrono::duration<double, std::milli>(now - stageStart).count();
+            completeProfile->report(now);
             addBuildPhase(BuildPhase::StageB, timing.completeMs);
             reportDescriptorCaches();
         }
