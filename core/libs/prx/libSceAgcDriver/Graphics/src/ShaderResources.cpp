@@ -8760,20 +8760,31 @@ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderR
         std::uint32_t element;
         GuestTextureResource resource;
     };
-    using FamilyKey = std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
-    std::map<FamilyKey, std::vector<Member>> families;
+    const auto familyOf = [](const Member& member) {
+        const auto& resource = member.resource;
+        return std::tuple{resource.baseAddress, resource.pipeBankXor, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.mipCount, resource.baseLevel, resource.lastLevel, resource.depthOrLastArray, resource.baseArray};
+    };
+    std::vector<Member> candidates;
     for (std::uint32_t element = 0; element < binding.count && elementBase + element < capacity; ++element) {
         if (element < binding.imageWritten.size() && binding.imageWritten[element]) continue;
         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
         if (IsNullTextureResource(words)) continue;
         const auto decoded = TryDecodeTextureResource(words);
         if (decoded.rejection) continue;
-        const auto& resource = decoded.resource;
-        const FamilyKey key{resource.baseAddress, resource.pipeBankXor, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.mipCount, resource.baseLevel, resource.lastLevel, resource.depthOrLastArray, resource.baseArray};
-        families[key].push_back({element, resource});
+        candidates.push_back({element, decoded.resource});
     }
     std::vector<std::uint32_t> representatives;
-    for (const auto& [key, members] : families) {
+    std::ranges::sort(candidates, [&](const Member& left, const Member& right) {
+        const auto leftFamily = familyOf(left);
+        const auto rightFamily = familyOf(right);
+        return leftFamily == rightFamily ? left.element < right.element : leftFamily < rightFamily;
+    });
+    auto remaining = std::span<const Member>(candidates);
+    while (!remaining.empty()) {
+        const auto family = familyOf(remaining.front());
+        const auto end = std::ranges::find_if_not(remaining, [&](const Member& member) { return familyOf(member) == family; });
+        const auto members = remaining.first(static_cast<std::size_t>(end - remaining.begin()));
+        remaining = remaining.subspan(members.size());
         const auto& first = members.front().resource;
         const auto otherExtent = [&](const Member& member) { return member.resource.width != first.width || member.resource.height != first.height; };
         if (std::none_of(members.begin(), members.end(), otherExtent)) continue;
