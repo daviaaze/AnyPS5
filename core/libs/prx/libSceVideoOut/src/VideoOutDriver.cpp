@@ -19,6 +19,7 @@
 #include "SDL.h"
 #include "SDL_vulkan.h"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/CpuPartition.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceVideoOut/include/MainThread.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
@@ -1134,6 +1135,9 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         if (HeadlessMode()) AgcDriverAttachWindow_nid_postfix({&headlessContext, extensions, &createHeadlessSurface, &headlessDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr});
         else AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr});
         hdrGeneration = AgcDriver::CurrentHostHdr().generation;
+#ifdef __linux__
+        CpuPartition::CpuPartitionPinDriver_nid_no_patch(CpuPartition::DriverThread::Other);
+#endif
     } catch (...) {
         hdrProbe.Release();
         OnMainThread([&] { window.Destroy(); });

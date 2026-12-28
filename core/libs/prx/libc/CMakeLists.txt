@@ -323,6 +323,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LocaleSupport.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/SonyCrt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Process.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/CpuPartition.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Hostname.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DeviceName.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Environment.cpp
@@ -2873,6 +2874,9 @@ if(BUILD_TESTING)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
         add_test_executable(cpu_topology_tests ${LIBS_INCLUDE_DIR}/tests/CpuTopology.cpp)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(cpu_topology_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/CpuPartition.cpp)
+        endif()
         target_include_directories(cpu_topology_tests PRIVATE ${LIBS_INCLUDE_DIR})
         add_test(NAME cpu_topology COMMAND cpu_topology_tests)
         if(WIN32)
