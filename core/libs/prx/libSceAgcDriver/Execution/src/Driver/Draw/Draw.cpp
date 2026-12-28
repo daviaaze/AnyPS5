@@ -2008,6 +2008,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             std::fprintf(stderr, "[drawvariant] 0x%llx stage %d code 0x%llx\n", static_cast<unsigned long long>(stages[i].program->variantId), static_cast<int>(stages[i].stage), static_cast<unsigned long long>(programs[i].binary.codeAddress));
         }
     }
+    if (DrawRun::Profiled() && DrawRun::Permitted() && drawParameters.indirect && submission.queue == 0 && !deferredLabels().labels.empty()) DrawRun::NoteBlocked(DrawRunBlock::Labels);
     if (pipelined && (!drawParameters.indirect || pipelinedIndirect) && (tail.queue == nullptr || deferredLabels().labels.empty())) {
         runCaptureCheckHook();
         if (capturedMemoryChanged(memory, {}, nullptr, compareRequired())) {
@@ -2019,10 +2020,23 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         phaseTiming.Phase(DrawRowVectors);
         auto writes = drawWriteRanges(graphics, stages);
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
+        if (DrawRun::Profiled() && DrawRun::Permitted() && !DrawRun::Active() && drawParameters.indirect && submission.queue == 0) {
+            const auto block = !tail.lowerDrawBase ? DrawRunBlock::NotLowered
+                : tail.behindWait ? DrawRunBlock::BehindWait
+                : !drawHit || verifyHit ? DrawRunBlock::NotHit
+                : patchedStages && !DrawRun::PatchedStagesAllowed() ? DrawRunBlock::PatchedData
+                : !tail.userPatches.empty() || dataEntry != nullptr ? DrawRunBlock::UserWords
+                : drawParameters.indirect->count != 1 || drawParameters.indirect->countIndirect ? DrawRunBlock::MultiRecord
+                : Graphics::ShadersWriteMemory(stages) ? DrawRunBlock::ShaderWrites
+                : !canOpenRun() || forcedBarycentrics || stages.size() != programs.size() ? DrawRunBlock::Other
+                : writesFeedCapture(withDccKeys(writes), reads) ? DrawRunBlock::Feedback
+                : DrawRunBlock::Count;
+            if (block != DrawRunBlock::Count) DrawRun::NoteBlocked(block);
+        }
         if (tail.lowerDrawBase && registerKey && canOpenRun() && drawParameters.indirect->count == 1 &&
             !drawParameters.indirect->countIndirect && tail.userPatches.empty() && dataEntry == nullptr &&
             (!drawParameters.indexed || drawParameters.indirect->indexLimitOnCpu) &&
-            !patchedStages && !forcedBarycentrics && stages.size() == programs.size() &&
+            (!patchedStages || DrawRun::PatchedStagesAllowed()) && !forcedBarycentrics && stages.size() == programs.size() &&
             !verifyHit && !verifyDrawRecipe() && !verifyDrawDataHits() && !gpuLock.owns_lock() &&
             !Graphics::ShadersWriteMemory(stages)) {
             auto runWrites = withDccKeys(writes);
@@ -2031,6 +2045,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 run->indirectShape = IndirectDrawShape(drawParameters, true);
                 run->draws.push_back(drawParameters);
                 run->arguments.push_back(drawParameters.indirect->arguments);
+                DrawRun::NoteOpened(drawKey);
                 DrawRun::Slot() = std::move(run);
                 phaseTiming.Phase(DrawRowLockWait);
                 timing.Mark("draw_run_opened");
@@ -2199,6 +2214,7 @@ void Driver::sealDrawRun(DrawRunSeal reason) {
     DrawRun::Slot().reset();
     const auto run = std::static_pointer_cast<DrawRunShared>(held);
     if (run == nullptr) return;
+    DrawRun::NoteEnded(reason, run->drawKey);
     const auto members = run->Members();
     DrawRun::NoteSealed(reason, members);
     auto writes = std::move(run->writes);

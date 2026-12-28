@@ -376,14 +376,20 @@ void Driver::execute(Submission& submission) {
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
         if (stateFastPath && !predicated && statePacketOpcode(opcode) && (submission.queue == 0 || opcode == 0x76)) {
-            if (DrawRun::Active()) DrawRun::SealStatePacket();
+            if (DrawRun::Active()) {
+                DrawRun::NoteEndingPacket(opcode);
+                DrawRun::SealStatePacket();
+            }
             recent.Record(cursor);
             Pm4::Execute(packet, queue);
             ++stateCount.packets;
             cursor = nextCursor;
             continue;
         }
-        if (DrawRun::Active() && (predicated || header == FlipPacketHeader || header == RenderingWaitPacketHeader || (!Pm4::IndirectDrawOpcode(opcode) && opcode != 0x11) || submission.flips.contains(cursor))) DrawRun::Seal(predicated ? DrawRunSeal::Predication : DrawRunSeal::Packet);
+        if (DrawRun::Active() && (predicated || header == FlipPacketHeader || header == RenderingWaitPacketHeader || (!Pm4::IndirectDrawOpcode(opcode) && opcode != 0x11) || submission.flips.contains(cursor))) {
+            DrawRun::NoteEndingPacket(opcode);
+            DrawRun::Seal(predicated ? DrawRunSeal::Predication : DrawRunSeal::Packet);
+        }
         struct StoreGuard {
             bool set = false;
             ~StoreGuard() {
