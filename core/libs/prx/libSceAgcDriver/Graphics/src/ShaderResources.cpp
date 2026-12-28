@@ -9226,9 +9226,9 @@ void ShaderResources::resolveImageTables() {
                 } else if (entry.partner) {
                     const auto index = table.elementTextures[entry.representative];
                     const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
-                    if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView() && !forcesSrgb(element, DecodeTextureResource(partnerWords))) {
-                        const auto partnerResource = DecodeTextureResource(partnerWords);
-                        reused->bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
+                    const auto partnerResource = index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView() ? std::optional{DecodeTextureResource(partnerWords)} : std::nullopt;
+                    if (partnerResource && !forcesSrgb(element, *partnerResource)) {
+                        reused->bound[element] = bind(element, words, textures[index], *partnerResource, DescribeSurface(*partnerResource).guestBytes, false);
                         if (reused->bound[element].empty()) {
                             arrayViewTextures.insert(textures.size() - 1u);
                             counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
