@@ -9662,11 +9662,14 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
     for (const auto& binding : deferredCompute.program->bindings) {
         if (binding.role != ShaderRecompiler::DescriptorRole::ImageTable) continue;
         for (std::size_t element = 0; element < binding.guestDescriptor.size() / 8u; ++element) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 8u, 8u);
+            if (IsNullTextureResource(words)) continue;
+            const auto decoded = TryDecodeTextureResource(words);
+            if (decoded.rejection) continue;
             try {
-                const auto resource = DecodeTextureResource(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 8u, 8u));
-                const auto guestBytes = SurfaceGuestBytes(resource);
-                considerResource(resource, guestBytes, true);
-                considerKeys(resource.dccAddress, guestBytes);
+                const auto guestBytes = SurfaceGuestBytes(decoded.resource);
+                considerResource(decoded.resource, guestBytes, true);
+                considerKeys(decoded.resource.dccAddress, guestBytes);
             } catch (const std::runtime_error&) {
             }
         }
