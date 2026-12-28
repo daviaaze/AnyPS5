@@ -8,17 +8,20 @@ namespace {
 
 constexpr std::uint64_t ChunkPageBytes = 4096;
 
-std::uint64_t hashChunk(const CapturedChunk& chunk) {
-    std::uint64_t hash = 0xcbf29ce484222325ull ^ chunk.runs.size();
+using ChunkRuns = std::span<const std::pair<std::uint64_t, std::uint64_t>>;
+using ChunkWords = std::span<const std::uint32_t>;
+
+std::uint64_t hashChunk(ChunkRuns runs, ChunkWords words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull ^ runs.size();
     const auto mix = [&](std::uint64_t value) {
         hash = (hash ^ value) * 0x100000001b3ull;
         hash ^= hash >> 29u;
     };
-    for (const auto& [begin, end] : chunk.runs) {
+    for (const auto& [begin, end] : runs) {
         mix(begin);
         mix(end);
     }
-    for (const auto word : chunk.words) mix(word);
+    for (const auto word : words) mix(word);
     return hash;
 }
 
@@ -32,7 +35,10 @@ bool SameCapturedChunk(const CapturedChunk& left, const CapturedChunk& right) {
     return left.hash == right.hash && left.runs == right.runs && left.words == right.words;
 }
 
-std::vector<std::shared_ptr<const CapturedChunk>> ChunkCapturedRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::uint32_t> words) {
+namespace {
+
+template<class Lookup>
+std::vector<std::shared_ptr<const CapturedChunk>> chunkCapturedRuns(ChunkRuns runs, ChunkWords words, Lookup lookup) {
     std::vector<std::shared_ptr<const CapturedChunk>> chunks;
     std::size_t offset = 0;
     for (std::size_t first = 0; first < runs.size();) {
@@ -42,16 +48,42 @@ std::vector<std::shared_ptr<const CapturedChunk>> ChunkCapturedRuns(std::span<co
         std::size_t count = 0;
         for (auto run = first; run < last; ++run) count += static_cast<std::size_t>((runs[run].second - runs[run].first) / sizeof(std::uint32_t));
         if (offset + count > words.size()) return {};
-        auto chunk = std::make_shared<CapturedChunk>();
-        chunk->runs.assign(runs.begin() + static_cast<std::ptrdiff_t>(first), runs.begin() + static_cast<std::ptrdiff_t>(last));
-        chunk->words.assign(words.begin() + static_cast<std::ptrdiff_t>(offset), words.begin() + static_cast<std::ptrdiff_t>(offset + count));
-        chunk->hash = hashChunk(*chunk);
-        chunks.push_back(std::move(chunk));
+        const auto chunkRuns = runs.subspan(first, last - first);
+        const auto chunkWords = words.subspan(offset, count);
+        const auto hash = hashChunk(chunkRuns, chunkWords);
+        auto existing = lookup(hash, chunkRuns, chunkWords);
+        if (existing != nullptr) {
+            chunks.push_back(std::move(existing));
+        } else {
+            auto chunk = std::make_shared<CapturedChunk>();
+            chunk->runs.assign(chunkRuns.begin(), chunkRuns.end());
+            chunk->words.assign(chunkWords.begin(), chunkWords.end());
+            chunk->hash = hash;
+            chunks.push_back(std::move(chunk));
+        }
         offset += count;
         first = last;
     }
     if (offset != words.size()) return {};
     return chunks;
+}
+
+template<class Lookup>
+void shareCapturedWords(DispatchVariant& variant, Lookup lookup) {
+    if (!variant.chunks.empty() || variant.runs.empty()) return;
+    auto chunks = chunkCapturedRuns(variant.runs, variant.words, lookup);
+    if (chunks.empty()) return;
+    variant.chunks = std::move(chunks);
+    variant.chunksUnpublished = true;
+    std::vector<std::uint32_t>().swap(variant.words);
+}
+
+constexpr auto NoChunkLookup = [](std::uint64_t, ChunkRuns, ChunkWords) { return std::shared_ptr<const CapturedChunk>{}; };
+
+}
+
+std::vector<std::shared_ptr<const CapturedChunk>> ChunkCapturedRuns(ChunkRuns runs, ChunkWords words) {
+    return chunkCapturedRuns(runs, words, NoChunkLookup);
 }
 
 std::size_t CapturedWordCount(const DispatchVariant& variant) {
@@ -70,12 +102,18 @@ std::vector<std::uint32_t> CapturedWords(const DispatchVariant& variant) {
 }
 
 void ShareCapturedWords(DispatchVariant& variant) {
-    if (!variant.chunks.empty() || variant.runs.empty()) return;
-    auto chunks = ChunkCapturedRuns(variant.runs, variant.words);
-    if (chunks.empty()) return;
-    variant.chunks = std::move(chunks);
-    variant.chunksUnpublished = true;
-    std::vector<std::uint32_t>().swap(variant.words);
+    shareCapturedWords(variant, NoChunkLookup);
+}
+
+void CapturedChunkTable::Share(DispatchVariant& variant) const {
+    shareCapturedWords(variant, [&](std::uint64_t hash, ChunkRuns runs, ChunkWords words) -> std::shared_ptr<const CapturedChunk> {
+        const auto bucket = held.find(hash);
+        if (bucket == held.end()) return {};
+        for (const auto& reference : bucket->second) {
+            if (std::ranges::equal(runs, reference.chunk->runs) && std::ranges::equal(words, reference.chunk->words)) return reference.chunk;
+        }
+        return {};
+    });
 }
 
 bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right) {

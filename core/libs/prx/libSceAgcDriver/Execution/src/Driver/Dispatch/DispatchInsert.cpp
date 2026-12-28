@@ -184,8 +184,8 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
             stable = captureStable(srtRegions);
         }
-        if (stable) ShareDispatchWords(*fresh);
         std::lock_guard cacheLock(dispatchCacheMutex);
+        if (stable && fresh->linking == nullptr && !stampValidate() && DispatchCacheSharedPages()) dispatchCacheChunks.Share(*fresh);
         if (profile && missedEntry != nullptr && missedDiffering) classifyDiffering(address, key, *missedEntry->variants.front(), *fresh, capture.get(), entryCounters);
         if (stable) {
             ++entryCounters.inserts;

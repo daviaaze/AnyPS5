@@ -131,6 +131,7 @@ struct CapturedChunkFootprint {
 
 class CapturedChunkTable {
 public:
+    void Share(DispatchVariant& variant) const;
     std::uint64_t Intern(DispatchVariant& variant) const;
     std::uint64_t Account(const DispatchVariant& variant, bool added);
     void Clear();
