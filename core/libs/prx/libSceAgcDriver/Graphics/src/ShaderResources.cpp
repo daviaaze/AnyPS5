@@ -10604,24 +10604,19 @@ bool ShaderResources::StorePages() const {
     return bda != nullptr && bda->StorePages();
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftInPlace(const DrawBindings& bindings) const {
-    auto reads = guestMemory.InPlaceReads();
-    std::erase_if(reads, [&](const std::pair<std::uint64_t, std::uint64_t>& read) {
-        bool snapshotted = false;
-        for (std::size_t index = 0; index < allocations.size(); ++index) {
-            const auto& item = allocations[index];
-            if (!item.guest || item.size == 0 || item.address == 0) continue;
-            const auto begin = item.address - item.adjustment;
-            const auto end = begin + GuestBufferMemory::ViewBytes(item.size, item.adjustment);
-            if (end <= read.first || read.second <= begin) continue;
-            const auto snapshot = std::ranges::find(bindings.snapshots, index, &DrawBindings::Snapshot::allocation);
-            if (snapshot == bindings.snapshots.end() || snapshot->buffer == nullptr) return false;
-            snapshotted = true;
-        }
-        return snapshotted;
-    });
-    reads.insert(reads.end(), bindlessReads.begin(), bindlessReads.end());
-    return reads;
+bool ShaderResources::readLeftInPlace(const DrawBindings& bindings, std::pair<std::uint64_t, std::uint64_t> read) const {
+    bool snapshotted = false;
+    for (std::size_t index = 0; index < allocations.size(); ++index) {
+        const auto& item = allocations[index];
+        if (!item.guest || item.size == 0 || item.address == 0) continue;
+        const auto begin = item.address - item.adjustment;
+        const auto end = begin + GuestBufferMemory::ViewBytes(item.size, item.adjustment);
+        if (end <= read.first || read.second <= begin) continue;
+        const auto snapshot = std::ranges::find(bindings.snapshots, index, &DrawBindings::Snapshot::allocation);
+        if (snapshot == bindings.snapshots.end() || snapshot->buffer == nullptr) return true;
+        snapshotted = true;
+    }
+    return !snapshotted;
 }
 
 void ShaderResources::RequireStorageDccKeysWritable() const {
@@ -10695,10 +10690,19 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
         recorder.NotePendingReads(split->own, kind);
-    } else if (drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease()) {
-        recorder.NotePendingReads(readsLeftInPlace(*drawBindings), kind);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        const bool filter = drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease();
+        struct ReadNotes {
+            ShaderResources& resources;
+            Recorder& recorder;
+            const DrawBindings* bindings;
+            Recorder::ReadKind kind;
+        } notes{*this, recorder, filter ? drawBindings : nullptr, kind};
+        guestMemory.VisitInPlaceReads(&notes, [](void* context, std::pair<std::uint64_t, std::uint64_t> read) {
+            auto& notes = *static_cast<ReadNotes*>(context);
+            if (notes.bindings == nullptr || notes.resources.readLeftInPlace(*notes.bindings, read)) notes.recorder.NotePendingReads(std::span(&read, 1), notes.kind);
+        });
+        if (filter) recorder.NotePendingReads(bindlessReads, kind);
     }
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;

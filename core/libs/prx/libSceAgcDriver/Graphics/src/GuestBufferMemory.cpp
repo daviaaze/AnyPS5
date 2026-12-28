@@ -11621,14 +11621,20 @@ bool GuestBufferMemory::addressWritable(const Region& region) {
 
 void GuestBufferMemory::InPlaceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
     result.clear();
+    VisitInPlaceReads(&result, [](void* out, std::pair<std::uint64_t, std::uint64_t> read) {
+        static_cast<std::vector<std::pair<std::uint64_t, std::uint64_t>>*>(out)->push_back(read);
+    });
+}
+
+void GuestBufferMemory::VisitInPlaceReads(void* context, void (*visit)(void*, std::pair<std::uint64_t, std::uint64_t>)) const {
     if (!uploaded || committed) return;
     if (space != nullptr) {
         for (const auto& region : space->base) {
-            if (region.direct != nullptr) result.emplace_back(region.begin, region.end);
+            if (region.direct != nullptr) visit(context, {region.begin, region.end});
         }
     }
     for (const auto& region : regions) {
-        if (region.direct != nullptr) result.emplace_back(region.begin, inPlaceEnd(region));
+        if (region.direct != nullptr) visit(context, {region.begin, inPlaceEnd(region)});
     }
 }
 
