@@ -6598,7 +6598,8 @@ std::size_t DispatchMoveBytes() {
 }
 
 ResourceCache::Key DispatchContentKey(const Graphics::CompiledShader& shader, VkDevice device, bool movable = true) {
-    auto key = Graphics::ShaderResources::ContentKey(shader, !TemplateDataRefresh(), movable && DispatchMove());
+    ResourceCache::Key key;
+    Graphics::ShaderResources::AppendContentKey(shader, !TemplateDataRefresh(), movable && DispatchMove(), key, 2);
     const auto deviceHandle = reinterpret_cast<std::uint64_t>(device);
     key.push_back(static_cast<std::uint32_t>(deviceHandle));
     key.push_back(static_cast<std::uint32_t>(deviceHandle >> 32u));
