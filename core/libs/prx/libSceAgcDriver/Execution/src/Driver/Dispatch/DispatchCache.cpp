@@ -8,6 +8,60 @@
 
 namespace AgcDriver::DriverDetail {
 
+namespace {
+
+std::uint64_t AdmissionHash(std::uint64_t identity) {
+    identity ^= identity >> 32;
+    identity *= 0x9e3779b97f4a7c15ull;
+    return identity ^ (identity >> 32);
+}
+
+}
+
+DispatchAdmission::Decision DispatchAdmission::Decide(std::uint64_t identity) {
+    const auto hash = AdmissionHash(identity);
+    const auto tag = hash & ~StateMask;
+    auto& slot = slots[hash % slots.size()];
+    auto value = slot.load(std::memory_order_relaxed);
+    for (;;) {
+        const auto state = value & StateMask;
+        if ((value & ~StateMask) != tag || state < Warmup) return Decision::Admit;
+        const auto next = state == Warmup + ProbePeriod - 1 ? Warmup : state + 1;
+        if (slot.compare_exchange_weak(value, tag | next, std::memory_order_relaxed)) {
+            return next == Warmup ? Decision::Probe : Decision::Skip;
+        }
+    }
+}
+
+void DispatchAdmission::Inserted(std::uint64_t identity) {
+    const auto hash = AdmissionHash(identity);
+    const auto tag = hash & ~StateMask;
+    auto& slot = slots[hash % slots.size()];
+    auto value = slot.load(std::memory_order_relaxed);
+    for (;;) {
+        const auto state = (value & ~StateMask) == tag ? value & StateMask : 0;
+        if (state >= Warmup || slot.compare_exchange_weak(value, tag | (state + 1), std::memory_order_relaxed)) return;
+    }
+}
+
+void DispatchAdmission::Hit(std::uint64_t identity) {
+    const auto hash = AdmissionHash(identity);
+    const auto tag = hash & ~StateMask;
+    auto& slot = slots[hash % slots.size()];
+    auto value = slot.load(std::memory_order_relaxed);
+    while ((value & ~StateMask) == tag && value != tag &&
+           !slot.compare_exchange_weak(value, tag, std::memory_order_relaxed)) {}
+}
+
+void Driver::noteDispatchAdmissionHit(DispatchVariant& variant, bool profile) {
+    if (variant.admissionIdentity == 0) return;
+    dispatchAdmission.Hit(variant.admissionIdentity);
+    if (profile && variant.admissionProbe) {
+        variant.admissionProbe = false;
+        ++entryCounters.admissionProbeHits;
+    }
+}
+
 bool Driver::stampValidate() {
     static const bool stamp = std::getenv("APS5_DISPATCH_STAMP_VALIDATE") != nullptr;
     return stamp;

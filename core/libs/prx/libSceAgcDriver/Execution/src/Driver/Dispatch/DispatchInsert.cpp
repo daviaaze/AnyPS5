@@ -102,7 +102,17 @@ void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVar
 
 void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking, std::uint64_t identity, std::span<const std::uint32_t> userData) {
     if (!noDispatchCache) {
+        static const bool admissionEnabled = std::getenv("APS5_NO_DISPATCH_ADMISSION") == nullptr;
+        const auto admissionIdentity = admissionEnabled && !stampValidate() && !verifyDataHits() ? (identity != 0 ? identity : address) : 0;
+        const auto admission = admissionIdentity != 0 ? dispatchAdmission.Decide(admissionIdentity) : DispatchAdmission::Decision::Admit;
+        if (admission == DispatchAdmission::Decision::Skip) {
+            if (profile) dispatchAdmissionSkipped.fetch_add(1, std::memory_order_relaxed);
+            phaseTiming.Phase(PhaseInsert);
+            return;
+        }
         auto fresh = std::make_shared<DispatchVariant>();
+        fresh->admissionIdentity = admissionIdentity;
+        fresh->admissionProbe = admission == DispatchAdmission::Decision::Probe;
         fresh->compiled = compiledResult;
         if (capture != nullptr && !capture->snapshot.registeredImages.empty()) fresh->registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(capture->snapshot.registeredImages);
         fresh->shader = registeredShader;
@@ -189,6 +199,13 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             entryCounters.dataLeavesAliased += dataCounts.aliased;
             const auto inserted = fresh;
             storeDispatchVariant(key, std::move(fresh), missedEntry, attachVariant);
+            if (attachVariant == inserted) {
+                if (admissionIdentity != 0) dispatchAdmission.Inserted(admissionIdentity);
+                if (profile) {
+                    ++entryCounters.admissionInserts;
+                    if (inserted->admissionProbe) ++entryCounters.admissionProbes;
+                }
+            }
             if (relocatable && attachVariant == inserted) learnDispatchRelocation(identity, key, *inserted, userData);
         } else {
             ++entryCounters.unstable;

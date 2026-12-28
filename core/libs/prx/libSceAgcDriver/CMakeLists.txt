@@ -1023,6 +1023,20 @@ if(BUILD_TESTING)
         endif()
         agc_add_default_test(${agcTest})
     endforeach()
+    add_test(NAME agc_driver_dispatch_cache_admission_disabled COMMAND agc_driver_dispatch_cache_admission_tests disabled)
+    set_tests_properties(agc_driver_dispatch_cache_admission_disabled PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_DISPATCH_ADMISSION=1"
+            SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_dispatch_cache_admission_disabled PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    set_property(TEST agc_driver_dispatch_cache_admission APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "APS5_NO_DISPATCH_ADMISSION=unset:")
+    set_property(TEST agc_driver_dispatch_cache_admission agc_driver_dispatch_cache_admission_disabled
+            APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "APS5_PROFILE_DRAW=unset:" "APS5_NO_DATA_HITS=set:1" "APS5_VERIFY_DATA_HITS=unset:"
+            "APS5_DISPATCH_STAMP_VALIDATE=unset:" "APS5_NO_DISPATCH_CACHE=unset:")
 endif()
 
 foreach(agcExecutionTestName IN LISTS ANYPS5_AGC_EXECUTION_TESTS)

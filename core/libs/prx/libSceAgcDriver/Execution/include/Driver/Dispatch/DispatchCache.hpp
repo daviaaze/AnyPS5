@@ -52,6 +52,21 @@ std::uint64_t CapturedChunkBytes(const CapturedChunk& chunk);
 bool SameCapturedChunk(const CapturedChunk& left, const CapturedChunk& right);
 std::vector<std::shared_ptr<const CapturedChunk>> ChunkCapturedRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::uint32_t> words);
 
+class DispatchAdmission {
+public:
+    enum class Decision { Admit, Skip, Probe };
+
+    Decision Decide(std::uint64_t identity);
+    void Inserted(std::uint64_t identity);
+    void Hit(std::uint64_t identity);
+
+private:
+    static constexpr std::uint64_t Warmup = 8;
+    static constexpr std::uint64_t ProbePeriod = 8;
+    static constexpr std::uint64_t StateMask = 0xff;
+    std::array<std::atomic<std::uint64_t>, 1024> slots{};
+};
+
 struct DispatchVariant {
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
@@ -66,6 +81,9 @@ struct DispatchVariant {
     std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
 
     AtomicSharedPtr<const Recipe> recipe;
+    std::uint64_t admissionIdentity = 0;
+    bool admissionProbe = false;
+
 
     static constexpr std::uint32_t NoFlatBinding = std::numeric_limits<std::uint32_t>::max();
     std::vector<std::uint32_t> dataPositions;
@@ -148,6 +166,7 @@ struct EntryCounters {
     std::uint64_t variantsCompared = 0, variantsInserted = 0, variantsEvicted = 0;
 
     std::uint64_t dataHits = 0, dataWordsRefreshed = 0, dataVerified = 0, dataInserts = 0, dataPositionsInserted = 0, dataLeavesUnmapped = 0, dataLeavesMismatched = 0, dataLeavesAliased = 0;
+    std::uint64_t admissionInserts = 0, admissionProbes = 0, admissionProbeHits = 0;
     std::array<std::uint64_t, MaxDispatchVariants> dataHitsByRank{};
     std::set<std::size_t> differingPositions;
     std::size_t differingFirstPosition = std::numeric_limits<std::size_t>::max(), differingLastPosition = 0;

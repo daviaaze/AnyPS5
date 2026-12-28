@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
 
@@ -332,6 +333,7 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
     std::stable_partition(candidates.begin(), candidates.end(), [](const Candidate& candidate) { return candidate.recipe; });
     DispatchRelocationCounters counters;
     std::shared_ptr<DispatchEntry> relocated;
+    std::shared_ptr<DispatchVariant> reusedDonor;
     for (const auto& candidate : candidates) {
         const auto& front = *candidate.entry->variants.front();
         const auto relocatable = front.relocatableWords;
@@ -375,6 +377,8 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
         for (const auto& variant : candidate.entry->variants) {
             if (variant == nullptr) continue;
             if (auto copy = relocatedVariant(*variant, moves, userDescriptors, userData, counters); copy != nullptr) {
+                copy->admissionIdentity = variant->admissionIdentity;
+                reusedDonor = variant;
                 entry->variants.push_back(std::move(copy));
                 break;
             }
@@ -399,6 +403,8 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
         return;
     }
     if (dispatchCache.contains(key)) return;
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    noteDispatchAdmissionHit(*reusedDonor, profile);
     ++total.relocated;
     relocationsMade.fetch_add(1, std::memory_order_relaxed);
     relocated->touched = dispatchCacheHits;

@@ -13,7 +13,13 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         ++entryCounters.lookups;
         const auto found = dispatchCache.find(key);
         std::shared_ptr<DispatchEntry> entry = found != dispatchCache.end() ? found->second : nullptr;
-        if (entry == nullptr) ++entryCounters.absent;
+        if (entry == nullptr) {
+            ++entryCounters.absent;
+            if (profile && std::chrono::steady_clock::now() - entryCounters.lastReport > std::chrono::seconds(10)) {
+                reportDispatchCache(entryCounters);
+                if (dispatchRelocationEnabled()) reportDispatchRelocation();
+            }
+        }
         if (validateUnlocked) cacheLock.unlock();
         phaseTiming.Phase(PhaseLookup);
         if (entry != nullptr) {
@@ -123,6 +129,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             }
             if (current) {
                 ++counters.variantHitsByRank[rank];
+                noteDispatchAdmissionHit(*variant, profile);
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
