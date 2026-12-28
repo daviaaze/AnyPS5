@@ -5539,6 +5539,9 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             if (settledReads && recorder != nullptr && !LeaseWritesPending() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !recorder->QueuedStoreOverlaps(address, bytes) && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
             return IndirectDrawPath::Gpu;
         };
+        const bool countLimitRead = profile && args->indexLimitOnCpu;
+        const auto limitWaitsBefore = countLimitRead ? Recorder::ThreadHookWaits() : 0u;
+        const auto limitWaitedBefore = countLimitRead ? Recorder::ThreadWaitedMs() : 0.0;
         const auto rangeBytes = args->RangeBytes();
         if (rangeBytes == 0) {
             report(" indirect draw without records");
@@ -5563,9 +5566,6 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             // The reads wait for the producing batch through the flush hook, as the driver's
             // resolve did for every indirect dispatch before its GPU path.
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const bool countLimitRead = profile && args->indexLimitOnCpu;
-            const auto limitWaitsBefore = countLimitRead ? Recorder::ThreadHookWaits() : 0u;
-            const auto limitWaitedBefore = countLimitRead ? Recorder::ThreadWaitedMs() : 0.0;
             FinishLeaseWrites();
             const auto count = std::min(args->countIndirect ? Pm4::ReadDrawCount(*args) : args->count, args->count);
             records.reserve(count);
@@ -5576,7 +5576,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 auto& stats = Profile();
                 std::lock_guard lock(stats.mutex);
                 ++stats.indexLimitReads;
-                if (waits != 0) ++stats.indexLimitWaits;
+                if (waits != 0 || waitedMs > 0) ++stats.indexLimitWaits;
                 stats.indexLimitWaitUs += waitedMs * 1000.0;
             }
             if (profile) indirect.readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
@@ -6859,6 +6859,10 @@ FragmentOutputLookups ThreadFragmentOutputLookups() {
 
 std::uint64_t CompletionRunBatches() {
     return completionRunBatches.load(std::memory_order_relaxed);
+}
+
+std::size_t ColorDccKeyBytes(const ColorTarget& color) {
+    return colorKeyCount(color, color.bytes) * std::max({color.depth, color.layers, 1u});
 }
 
 VkDrawCounts TakeVkDrawCounts() {

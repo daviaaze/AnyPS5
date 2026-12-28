@@ -25,6 +25,7 @@ struct VkDrawCounts {
 };
 std::uint64_t CompletionRunBatches();
 VkDrawCounts TakeVkDrawCounts();
+std::size_t ColorDccKeyBytes(const ColorTarget& color);
 
 struct HostImport;
 

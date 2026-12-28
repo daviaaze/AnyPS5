@@ -54,6 +54,7 @@ alignas(256) std::array<std::uint32_t, 4> ColorWord{0x3f800000u, 0, 0, 0};
 alignas(256) std::array<std::uint64_t, 4> ColorRoot{};
 bool Completion = false;
 bool Feedback = false;
+const void* FeedbackSource = nullptr;
 constexpr std::size_t TargetBlock = 65536;
 using Target = std::span<std::byte>;
 Target TargetA, TargetB, TargetC, TargetD;
@@ -116,7 +117,7 @@ void AppendState(std::vector<std::uint32_t>& words, bool lowered) {
     Append(words, 0x76, {0x008, static_cast<std::uint32_t>(pixel >> 8u)});
     Append(words, 0x76, {0x009, static_cast<std::uint32_t>(pixel >> 40u)});
     Append(words, 0x76, {0x00b, Completion || Feedback ? 4u : 2u});
-    if (Feedback) Append(words, 0x76, {0x00c, Low(TargetA.data()), High(TargetA.data())});
+    if (Feedback) Append(words, 0x76, {0x00c, Low(FeedbackSource), High(FeedbackSource)});
     else if (Completion) Append(words, 0x76, {0x00c, Low(ColorRoot.data()), High(ColorRoot.data())});
     else Append(words, 0x76, {0x00c, std::bit_cast<std::uint32_t>(1.0f)});
 }
@@ -270,7 +271,7 @@ void Accumulate(bool requireRuns) {
     Require(std::ranges::find(TargetA, Sum) != TargetA.end(), "the accumulating members drew nothing");
 }
 
-void DrawIntoCapture() {
+void DrawIntoCapture(bool requireRuns) {
     constexpr std::array<std::array<std::uint32_t, RecordWords>, 2> Members{{{3, 1, 0, 0, 0}, {3, 1, 0, 0, 0}}};
     constexpr float Initial = 1.0f;
     constexpr std::uint32_t Stale = 0xff0000ffu;
@@ -279,19 +280,37 @@ void DrawIntoCapture() {
         std::ranges::fill(TargetA, std::byte{0});
         std::memcpy(TargetA.data(), &Initial, sizeof(Initial));
     };
-    reset();
-    auto warm = BuildMembers(std::span(Members).first(1), false, false);
-    Submit(warm, "the feedback warm-up");
-    Flush(TargetA);
-    reset();
+    const auto pixel = [&] {
+        std::uint32_t value = 0;
+        std::memcpy(&value, TargetA.data(), sizeof(value));
+        return value;
+    };
+    const auto warm = [&](const void* source) {
+        FeedbackSource = source;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            reset();
+            auto words = BuildMembers(std::span(Members).first(1), false, false);
+            Submit(words, "the feedback warm-up");
+            Flush(TargetA);
+            Require(pixel() == Stale, "the feedback warm-up did not write the color it read");
+        }
+    };
+    const auto measure = [&] {
+        reset();
+        auto words = BuildMembers(Members, false, false);
+        Submit(words, "the feedback draws");
+        Flush(TargetA);
+    };
+    warm(ColorWord.data());
+    const auto control = DrawRun::RunsFormed();
+    measure();
+    if (requireRuns) Require(DrawRun::RunsFormed() > control, "the draws whose capture they do not write formed no run");
+    Require(pixel() == Stale, "the non-overlapping draws did not write the color they read");
+    warm(TargetA.data());
     const auto runs = DrawRun::RunsFormed();
-    auto words = BuildMembers(Members, false, false);
-    Submit(words, "the feedback draws");
-    Flush(TargetA);
-    std::uint32_t first = 0;
-    std::memcpy(&first, TargetA.data(), sizeof(first));
+    measure();
     Require(DrawRun::RunsFormed() == runs, "a run formed although its draws write the bytes their capture reads");
-    Require(first != Stale, "the second draw reused the capture the first draw overwrote");
+    Require(pixel() != Stale, "the second draw reused the capture the first draw overwrote");
 }
 
 }
@@ -340,7 +359,7 @@ int main(int argc, char** argv) {
         Register(PixelHeader, pixel.data(), pixel.size_bytes(), 1);
         if (accumulate || Feedback) {
             if (accumulate) Accumulate(mode == "--require-runs");
-            else DrawIntoCapture();
+            else DrawIntoCapture(mode == "--require-runs");
             if (mode == "--forbid-runs") Require(DrawRun::RunsFormed() == 0, "a draw run formed with APS5_NO_DRAW_RUNS set");
             std::printf("pixels=%016llx runs=%llu\n", static_cast<unsigned long long>(Hash(0xcbf29ce484222325ull, TargetA)), static_cast<unsigned long long>(DrawRun::RunsFormed()));
             AgcDriverShutdown_nid_postfix();

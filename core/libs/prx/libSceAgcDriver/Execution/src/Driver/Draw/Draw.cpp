@@ -1651,6 +1651,14 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         return std::ranges::any_of(reads, [&](const auto& range) { return RangesOverlap(writes, range.first, range.second); }) ||
             std::ranges::any_of(memory, [&](const auto& region) { return RangesOverlap(writes, region.guestAddress, region.guestAddress + region.bytes.size()); });
     };
+    const auto withDccKeys = [&](std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        const auto add = [&](const Graphics::ColorTarget& color) {
+            if (color.dccAddress != 0 && color.bytes != 0) ranges.emplace_back(color.dccAddress, color.dccAddress + Graphics::ColorDccKeyBytes(color));
+        };
+        if (graphics.hasColorTarget) add(graphics.color);
+        for (const auto& color : graphics.colors) add(color);
+        return ranges;
+    };
     const auto canOpenRun = [&] {
         return DrawRun::Permitted() && !DrawRun::Active() && !tail.behindWait && drawHit && tail.queue != nullptr && submission.queue == 0 &&
             !queue.splitRenderExtent && !traceIndirect && trace.token == 0 && traceToken == 0 && dumpTarget == 0 && dumpSlot1 == 0 &&
@@ -1922,9 +1930,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     }
                 }
                 auto writes = drawWriteRanges(graphics, stages);
-                auto captureReads = QueuedDrawReadRanges(Pm4::DrawParameters{}, stages);
-                if (recipePlan && records.size() == 1 && canOpenRun() && !Graphics::ShadersWriteMemory(stages) && !writesFeedCapture(writes, captureReads)) {
-                    auto run = makeRun(std::move(writes), std::move(captureReads));
+                if (recipePlan && records.size() == 1 && canOpenRun() && !Graphics::ShadersWriteMemory(stages)) {
+                  auto captureReads = QueuedDrawReadRanges(Pm4::DrawParameters{}, stages);
+                  auto runWrites = withDccKeys(writes);
+                  if (!writesFeedCapture(runWrites, captureReads)) {
+                    auto run = makeRun(std::move(runWrites), std::move(captureReads));
                     run->path = *indirectCpu;
                     run->recipe = std::move(recipe);
                     run->recipeStages = std::move(recipeStages);
@@ -1937,6 +1947,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     countRecordWords();
                     timing.Mark("draw_run_opened");
                     return drawn();
+                  }
                 }
                 auto reads = QueuedDrawReadRanges(direct, stages);
                 const auto commitQueue = submission.queue;
@@ -2014,8 +2025,9 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             !patchedStages && !forcedBarycentrics && stages.size() == programs.size() &&
             !verifyHit && !verifyDrawRecipe() && !verifyDrawDataHits() && !gpuLock.owns_lock() &&
             !Graphics::ShadersWriteMemory(stages)) {
-            if (!writesFeedCapture(writes, reads)) {
-                auto run = makeRun(std::move(writes), std::move(reads));
+            auto runWrites = withDccKeys(writes);
+            if (!writesFeedCapture(runWrites, reads)) {
+                auto run = makeRun(std::move(runWrites), std::move(reads));
                 run->indirectShape = IndirectDrawShape(drawParameters, true);
                 run->draws.push_back(drawParameters);
                 run->arguments.push_back(drawParameters.indirect->arguments);
