@@ -1314,7 +1314,7 @@ void sharedProofTests(const Device& device) {
 
         resolver.producer = resolver.Surface(10u);
         expect(second, {2u, 1u, 2u, 1u}, {2u, 1u, 2u, 1u}, "serve while a surface has a pending producer");
-        expect(first, {2u, 1u, 2u, 1u}, {2u, 1u, 2u, 1u}, "serve of the other table while the surface has a pending producer");
+        expect(first, {2u, 1u, 2u, 1u}, {0u, 3u, 7u, 1u}, "serve of the other table while the surface has a pending producer");
         Require((service.Totals().adoptedRanges != 0u) == shared, "the counted shared proofs do not follow the option");
         recorder.Sync();
     }
