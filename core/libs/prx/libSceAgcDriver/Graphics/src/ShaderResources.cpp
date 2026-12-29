@@ -1342,6 +1342,15 @@ bool layerRowsBinding(std::optional<ShaderRecompiler::DescriptorImageShape> shap
     return !depthCompare && shape == ShaderRecompiler::DescriptorImageShape::Image2D && resource.dimension == TextureDimension::k1DArray;
 }
 
+std::uint64_t registeredUntil(std::uint64_t address, std::uint64_t limit) {
+    while (address < limit) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false);
+        if (range == nullptr) break;
+        address = range->address + range->bytes;
+    }
+    return address;
+}
+
 void reportGuestAllocation(const GuestTextureResource& resource, std::uint64_t guestBytes) {
     const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false);
     const auto geometry = DescribeSurface(resource);
@@ -1352,6 +1361,8 @@ void reportGuestAllocation(const GuestTextureResource& resource, std::uint64_t g
     const auto end = range->address + range->bytes;
     const auto fitting = geometry.thick || geometry.layerBytes == 0 ? 0ull : std::min<std::uint64_t>(geometry.layers, (end - resource.baseAddress) / geometry.layerBytes);
     std::fprintf(stderr, "[gpu] view 0x%llx of %llu MiB lies in the guest allocation 0x%llx..0x%llx (%llu MiB, range 0x%llx..0x%llx, %s%s%s): %llu of its %u slices fit in the range\n", static_cast<unsigned long long>(resource.baseAddress), static_cast<unsigned long long>(guestBytes >> 20u), static_cast<unsigned long long>(range->allocationAddress), static_cast<unsigned long long>(range->allocationAddress + range->allocationBytes), static_cast<unsigned long long>(range->allocationBytes >> 20u), static_cast<unsigned long long>(range->address), static_cast<unsigned long long>(end), range->readable ? "r" : "-", range->writable ? "w" : "-", range->gpu ? "g" : "-", static_cast<unsigned long long>(fitting), geometry.layers);
+    const auto registered = registeredUntil(resource.baseAddress, resource.baseAddress + guestBytes);
+    std::fprintf(stderr, "[gpu] view 0x%llx: adjacent guest allocations cover %llu of its %llu MiB\n", static_cast<unsigned long long>(resource.baseAddress), static_cast<unsigned long long>(std::min(registered - resource.baseAddress, guestBytes) >> 20u), static_cast<unsigned long long>(guestBytes >> 20u));
 }
 
 std::optional<CommittedSlabs> committedSlabs(const GuestTextureResource& resource, std::uint64_t guestBytes, const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& committed) {
@@ -2707,19 +2718,24 @@ GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource
     if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
     if (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) return resource;
     const auto guestBytes = SurfaceGuestBytes(resource);
-    if (guestBytes < (1ull << 30u) || GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false) != nullptr) return resource;
-    if (DescribeSurface(resource).levelMajor) return resource;
+    if (guestBytes < (1ull << 30u) || DescribeSurface(resource).levelMajor) return resource;
     auto slice = resource;
     slice.depthOrLastArray = slice.baseArray;
     const auto sliceEnd = resource.baseAddress + SurfaceGuestBytes(slice);
-    const std::array later{std::pair{sliceEnd, resource.baseAddress + guestBytes}};
-    if (StorageTexture::AnyPendingOverlaps(later)) return resource;
-    for (const auto& [begin, end] : GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(guestBytes))) {
-        if (end > sliceEnd) return resource;
+    const auto viewEnd = resource.baseAddress + guestBytes;
+    const auto allocation = GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false);
+    if (allocation != nullptr) {
+        if (allocation->address + allocation->bytes >= sliceEnd || registeredUntil(resource.baseAddress, viewEnd) >= viewEnd) return resource;
+    } else {
+        const std::array later{std::pair{sliceEnd, viewEnd}};
+        if (StorageTexture::AnyPendingOverlaps(later)) return resource;
+        for (const auto& [begin, end] : GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(guestBytes))) {
+            if (end > sliceEnd) return resource;
+        }
     }
     static std::atomic<std::uint64_t> clamped{0};
     const auto count = clamped.fetch_add(1) + 1;
-    if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] array view 0x%llx (%ux%u format %u, slices %u..%u, %llu MiB) starts in no registered guest allocation; read as its first slice; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(guestBytes >> 20u), static_cast<unsigned long long>(count));
+    if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] array view 0x%llx (%ux%u format %u, slices %u..%u, %llu MiB) starts in %s; read as its first slice; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(guestBytes >> 20u), allocation == nullptr ? "no registered guest allocation" : "a guest allocation that ends inside its first slice, with unregistered memory after it", static_cast<unsigned long long>(count));
     if (slice.dccAddress == 0 || slice.mipCount != 1u || slice.baseArray == 0u) return slice;
     auto window = ViewedArrayWindow(slice, true);
     const auto layerBytes = DescribeSurface(slice).layerBytes;

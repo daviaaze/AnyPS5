@@ -392,9 +392,29 @@ static void RunUnmappedArrayViewTests() {
     auto small = view;
     small.depthOrLastArray = 3;
     Require(UnmappedArrayViewSlice(small).depthOrLastArray == 3u, "an array view under 1 GiB in no registered allocation was clamped");
-    auto mapped = view;
-    mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered);
-    Require(UnmappedArrayViewSlice(mapped).depthOrLastArray == 5248u, "a huge array view starting in a registered allocation was clamped");
+    auto stale = view;
+    stale.baseAddress = reinterpret_cast<std::uintptr_t>(registered);
+    Require(UnmappedArrayViewSlice(stale).depthOrLastArray == 2u, "a huge array view whose allocation ends inside its first slice, with unregistered memory after it, was not read as that slice");
+    auto owned = view;
+    owned.baseAddress = view.baseAddress + (std::uint64_t{1} << 36u);
+    auto first = owned;
+    first.depthOrLastArray = first.baseArray;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(reinterpret_cast<void*>(owned.baseAddress), static_cast<std::size_t>(SurfaceGuestBytes(first)), true, false, true);
+    }
+    Require(UnmappedArrayViewSlice(owned).depthOrLastArray == 5248u, "a huge array view whose allocation holds its first slice was clamped");
+    auto split = view;
+    split.baseAddress = owned.baseAddress + (std::uint64_t{1} << 34u);
+    split.depthOrLastArray = 80;
+    const auto splitBytes = static_cast<std::size_t>(SurfaceGuestBytes(split));
+    Require(splitBytes >= (1ull << 30u), "the split allocation test needs a view of at least 1 GiB");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(reinterpret_cast<void*>(split.baseAddress), registeredBytes, true, false, true);
+        mutation.Add(reinterpret_cast<void*>(split.baseAddress + registeredBytes), splitBytes - registeredBytes, true, true, true);
+    }
+    Require(UnmappedArrayViewSlice(split).depthOrLastArray == 80u, "a huge array view over adjacent allocations, the first smaller than a slice, was clamped");
 #ifndef _WIN32
     auto backed = view;
     backed.depthOrLastArray = 80;
