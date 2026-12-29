@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <ranges>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -25,6 +26,19 @@ namespace Abi = ShaderRecompiler::DeviceImageTableAbi;
 namespace Heap = ShaderRecompiler::BindlessImageAbi;
 
 std::atomic<std::uint64_t> oldPathNanoseconds{0};
+
+auto ProjectRecordKeys(std::span<const std::uint32_t> words, const Heap::TableUses& uses, std::uint32_t record) {
+    const auto offset = static_cast<std::size_t>(record) * Abi::DescriptorWords;
+    std::span<const Heap::TableUse> activeUses;
+    if (words.size() >= offset + Abi::DescriptorWords) {
+        words = words.subspan(offset, Abi::DescriptorWords);
+        if (!std::ranges::all_of(words, [](std::uint32_t word) { return word == 0xffffffffu; })) activeUses = uses.Values();
+    }
+    return activeUses | std::views::transform([words](const Heap::TableUse& use) {
+        const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
+        return Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler);
+    });
+}
 
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
@@ -246,13 +260,10 @@ bool TextureService::WaitPrimed(std::uint64_t id, std::uint32_t milliseconds) {
 }
 
 std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& tracked, std::uint32_t record) const {
-    if (tracked.words.size() < (static_cast<std::size_t>(record) + 1u) * Abi::DescriptorWords) return {};
-    const auto words = std::span<const std::uint32_t>(tracked.words).subspan(static_cast<std::size_t>(record) * Abi::DescriptorWords, Abi::DescriptorWords);
-    if (std::ranges::all_of(words, [](std::uint32_t word) { return word == 0xffffffffu; })) return {};
+    auto projected = ProjectRecordKeys(tracked.words, tracked.registration.uses, record);
     std::vector<DeviceImageKeys::Key> keys;
-    keys.reserve(tracked.registration.uses.size());
-    const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
-    for (const auto& use : tracked.registration.uses) keys.push_back(Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler));
+    keys.reserve(projected.size());
+    for (auto key : projected) keys.push_back(key);
     return keys;
 }
 
@@ -1083,7 +1094,7 @@ void TextureService::redecode(Tracked& tracked, Lock& lock) {
         return;
     }
     const auto end = registration.base + tracked.span;
-    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> rewritten;
+    std::vector<std::pair<std::uint32_t, std::array<std::uint32_t, Abi::DescriptorWords>>> rewritten;
     std::vector<std::uint64_t> generations = tracked.pageGenerations;
     std::vector<bool> changedPages(generations.size(), false);
     std::uint64_t pagesChanged = 0;
@@ -1108,11 +1119,11 @@ void TextureService::redecode(Tracked& tracked, Lock& lock) {
             if (address >= last) break;
             nextRecord = record + 1u;
             if (address + recordBytes <= first) continue;
-            std::vector<std::uint32_t> words(Abi::DescriptorWords, 0u);
+            std::array<std::uint32_t, Abi::DescriptorWords> words{};
             ++recordsRead;
             if (!memory->Read(address, std::span<std::uint32_t>(words).first(registration.dwords))) std::fill(words.begin(), words.end(), 0u);
             if (std::equal(words.begin(), words.end(), tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords)) continue;
-            rewritten.emplace_back(record, std::move(words));
+            rewritten.emplace_back(record, words);
         }
     }
     lock.lock();
@@ -1140,7 +1151,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
     }
     std::set<DeviceImageKeys::Key> wanted;
     for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-        for (const auto& key : recordKeys(tracked, record)) {
+        for (const auto& key : ProjectRecordKeys(tracked.words, tracked.registration.uses, record)) {
             if (!entries.contains(key) && !missPendingKeys.contains(key)) wanted.insert(key);
         }
     }
