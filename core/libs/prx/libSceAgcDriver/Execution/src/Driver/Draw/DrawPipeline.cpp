@@ -711,7 +711,11 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 namespace {
 
 RecordingTurn& SideTurn() {
-    static auto* turn = new RecordingTurn;
+    static auto* turn = [] {
+        RecordingTurn::Limits limits;
+        if (const char* text = std::getenv("APS5_RECORDING_TURN_DISPATCHES"); text != nullptr) limits.jobs = std::max(1u, static_cast<unsigned>(std::strtoul(text, nullptr, 10)));
+        return new RecordingTurn(limits);
+    }();
     return *turn;
 }
 

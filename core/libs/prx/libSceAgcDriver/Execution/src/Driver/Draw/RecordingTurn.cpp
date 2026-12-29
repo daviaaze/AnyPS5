@@ -39,10 +39,6 @@ void RecordingTurn::Begin() {
     }
     std::unique_lock lock(mutex);
     const bool mine = threadTurn.owner == this && threadTurn.turn != 0 && holder.load(std::memory_order_relaxed) == threadTurn.turn;
-    if (mine && held >= limits.jobs) {
-        ++counts.full;
-        release();
-    }
     if (!mine || held == 0) {
         const auto letPass = Clock::now() + limits.longest;
         for (;;) {
@@ -67,6 +63,9 @@ void RecordingTurn::End() {
     if (holder.load(std::memory_order_relaxed) != threadTurn.turn) return;
     recording = false;
     active = Clock::now();
+    if (held < limits.jobs) return;
+    ++counts.full;
+    release();
 }
 
 void RecordingTurn::Leave() {

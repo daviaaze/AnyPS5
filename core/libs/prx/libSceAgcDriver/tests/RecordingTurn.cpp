@@ -97,7 +97,6 @@ void BusyTurn() {
 void FullTurn() {
     RecordingTurn turn({2, 10s, 20s});
     Job(turn);
-    Job(turn);
     std::atomic<bool> passed{false};
     std::thread committer([&] {
         turn.Await();
@@ -106,6 +105,7 @@ void FullTurn() {
     std::this_thread::sleep_for(30ms);
     const bool early = passed.load();
     Job(turn);
+    Job(turn);
     const bool before = passed.load() || turn.Totals().waits == 1;
     committer.join();
     turn.Leave();
@@ -113,6 +113,25 @@ void FullTurn() {
     check(!early, "the committer passed a turn that was not full");
     check(before, "a full turn was taken again before the waiting committer passed");
     check(counts.full == 1 && counts.turns == 2 && counts.jobs == 3, "three jobs with room for two: " + std::to_string(counts.full) + " full, " + std::to_string(counts.turns) + " turns");
+}
+
+void SingleJobTurn() {
+    RecordingTurn turn({1, 10s, 20s});
+    Job(turn);
+    turn.Await();
+    turn.Begin();
+    std::atomic<bool> passed{false};
+    std::thread committer([&] {
+        turn.Await();
+        passed = true;
+    });
+    std::this_thread::sleep_for(30ms);
+    const bool early = passed.load();
+    turn.End();
+    committer.join();
+    const auto counts = turn.Totals();
+    check(!early, "the committer passed a job that was still recording");
+    check(counts.waits == 1 && counts.full == 2 && counts.turns == 2 && counts.expired == 0, "two jobs with room for one: the committer waited " + std::to_string(counts.waits) + " times, " + std::to_string(counts.full) + " full");
 }
 
 void NestedJob() {
@@ -168,6 +187,7 @@ int main() {
         IdleTurn();
         BusyTurn();
         FullTurn();
+        SingleJobTurn();
         NestedJob();
         ManyThreads();
         std::puts("recording turn tests passed");
