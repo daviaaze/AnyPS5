@@ -184,15 +184,66 @@ struct TextureKeyHash {
     }
 };
 
-TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words, VkComponentMapping components, bool depthCompare = false, bool tableViewClamp = false) {
+using TextureKeyWords = std::array<std::uint32_t, 8>;
+
+TextureKeyWords ProjectTextureKeyWords(std::span<const std::uint32_t> words) {
+    TextureKeyWords projected{};
+    std::copy(words.begin(), words.end(), projected.begin());
+    projected[5] &= ~((0xfffu << 8u) | (1u << 25u));
+    projected[6] &= ~0xffu;
+    ClearIgnoredTextureFields(projected);
+    return projected;
+}
+
+struct TableDescriptorMemoEntry {
+    TextureKeyWords words{};
+    TextureKeyWords projected{};
+    GuestTextureResource resource{};
+    std::uint64_t bytes = 0;
+    bool sized = false;
+    bool valid = false;
+    bool gcn = false;
+
+    std::uint64_t GuestBytes() {
+        if (!sized) {
+            bytes = SurfaceGuestBytes(resource);
+            sized = true;
+        }
+        return bytes;
+    }
+};
+
+TableDescriptorMemoEntry* TableDescriptor(std::span<const std::uint32_t> words, std::string& rejected) {
+    constexpr std::size_t Slots = 8192;
+    using Memo = std::array<TableDescriptorMemoEntry, Slots>;
+    struct Tag {};
+    auto& memo = HostThreadLocal<std::unique_ptr<Memo>, Tag>();
+    if (memo == nullptr) memo = std::make_unique<Memo>();
+    const bool gcn = ShaderRecompiler::GcnGuestShaders();
+    const auto hash = hashWords(14695981039346656037ull ^ static_cast<std::uint64_t>(gcn), words.data(), words.size());
+    auto& entry = (*memo)[(hash ^ (hash >> 32u)) % Slots];
+    if (!entry.valid || entry.gcn != gcn || !std::ranges::equal(entry.words, words)) {
+        const auto decoded = TryDecodeTextureResource(words);
+        if (decoded.rejection) {
+            rejected = *decoded.rejection;
+            return nullptr;
+        }
+        std::copy(words.begin(), words.end(), entry.words.begin());
+        entry.resource = decoded.resource;
+        entry.projected = ProjectTextureKeyWords(words);
+        entry.sized = false;
+        entry.valid = true;
+        entry.gcn = gcn;
+    }
+    return &entry;
+}
+
+TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words, VkComponentMapping components, bool depthCompare = false, bool tableViewClamp = false, const TextureKeyWords* projected = nullptr) {
     TextureKey key{device, {}, {static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a)}};
     key.depthCompare = depthCompare;
     key.tableViewClamp = tableViewClamp;
     key.allocation = ImageAllocationIdentity(words);
-    std::copy(words.begin(), words.end(), key.words.begin());
-    key.words[5] &= ~((0xfffu << 8u) | (1u << 25u));
-    key.words[6] &= ~0xffu;
-    ClearIgnoredTextureFields(key.words);
+    key.words = projected != nullptr ? *projected : ProjectTextureKeyWords(words);
     return key;
 }
 
@@ -1403,9 +1454,9 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
 }
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
-std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false, bool tableViewClamp = false);
+std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false, bool tableViewClamp = false, const TextureKeyWords* projected = nullptr);
 
-std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp) {
+std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp, const TextureKeyWords* projected) {
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
     const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto resource = UnmappedArrayViewSlice(windowed);
@@ -1454,13 +1505,13 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     if (depthBitsWidth == 32u && resource.format != float32) {
         auto bits = resource;
         bits.format = float32;
-        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp);
+        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, projected);
     }
     constexpr auto unorm16 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
     if (depthBitsWidth == 16u && resource.format != unorm16) {
         auto normalized = resource;
         normalized.format = unorm16;
-        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp);
+        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, projected);
     }
     const auto viewedWindow = [&] {
         const auto window = ViewedArrayWindow(resource, false);
@@ -1473,7 +1524,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         static std::atomic<std::uint64_t> windows{0};
         const auto count = windows.fetch_add(1) + 1;
         if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] sampled array view 0x%llx (%ux%u format %u, dimension %d, slices %u..%u) served from its viewed slices at 0x%llx; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<int>(resource.dimension), resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(window.baseAddress), static_cast<unsigned long long>(count));
-        return cachedTexture(context, words, window, components, 0, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp);
+        return cachedTexture(context, words, window, components, 0, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, projected);
     }
     if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
     const auto residency = depthCompare || layerRows || SrgbExpandsToRgba8(context, resource.format) ? std::nullopt : MinLodResidentLevels(resource);
@@ -1654,7 +1705,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     auto slabs = slabbed ? committedSlabs(resource, guestBytes, committed) : std::nullopt;
     const auto snapshotSize = snapshotBytes(slabs, bytes);
     auto& cache = Textures();
-    const auto key = MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp);
+    const auto key = MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp, projected);
     std::lock_guard lock(cache.mutex);
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
@@ -1939,7 +1990,7 @@ void reportHostResidency() {
 }
 #endif
 
-std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp) {
+std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp, const TextureKeyWords* projected) {
 #ifdef _WIN32
     reportHostResidency();
 #endif
@@ -1951,7 +2002,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     };
     if (memo.depth != 0 || words.size() > 8 || RuntimeSwitches::Set(RuntimeSwitch::NoSampledLookupMemo)) {
         const Nesting nested(memo.depth);
-        return lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp);
+        return lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp, projected);
     }
     const Nesting outer(memo.depth);
     SampledLookupKey key;
@@ -1979,12 +2030,12 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto unwatched = GuestMemory::UnwatchSerial();
     const auto pushes = lookupLogPushes;
-    auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp);
+    auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp, projected);
     if (texture == nullptr || lookupLogPushes != pushes + 1 || lookupLog().empty()) return texture;
     const auto& record = lookupLog().back();
     if (!MemoizableSampledLookup(record, *texture) || StorageTexture::PendingSerial() != pendingSerial || HostImportSetGeneration() != imports || GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations || GuestMemory::UnwatchSerial() != unwatched || DepthSurfaceOverlaps(context.device, record.resource.baseAddress, record.bytes)) return texture;
     if (memo.proofs.size() >= SampledLookupMemoEntries) memo.proofs.clear();
-    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp), record, pendingSerial, imports, allocations, unwatched});
+    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp, projected), record, pendingSerial, imports, allocations, unwatched});
     return texture;
 }
 
@@ -2687,13 +2738,13 @@ bool TableEntryTakesViewClamp(const Context& context, const GuestTextureResource
     return !context.imageViewMinLod && context.imageViewMinLodExtension && EffectiveMinLod(resource) != 0.0f;
 }
 
-std::shared_ptr<Texture> cachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType) {
-    if (EffectiveMinLod(resource) == 0.0f) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType);
+std::shared_ptr<Texture> cachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, const TextureKeyWords* projected = nullptr) {
+    if (EffectiveMinLod(resource) == 0.0f) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, false, projected);
     Require(context.imageViewMinLod || context.imageViewMinLodExtension, "a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
-    if (!TableEntryTakesViewClamp(context, resource)) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType);
+    if (!TableEntryTakesViewClamp(context, resource)) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, false, projected);
     auto viewContext = context;
     viewContext.imageViewMinLod = true;
-    return cachedTexture(viewContext, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, true);
+    return cachedTexture(viewContext, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, true, projected);
 }
 
 std::shared_ptr<Texture> CachedSampledTableTexture(const Context& context, std::span<const std::uint32_t> words) {
@@ -9108,18 +9159,17 @@ void ShaderResources::resolveImageTables() {
         };
         struct DecodedEntry {
             GuestTextureResource resource{};
+            TextureKeyWords projected{};
             std::uint64_t guestBytes = 0;
             bool firstLayer = false;
             std::string rejected;
         };
         const auto decodeEntry = [&](std::uint32_t element, std::span<const std::uint32_t> words) {
             DecodedEntry decoded;
-            const auto texture = TryDecodeTextureResource(words);
-            if (texture.rejection) {
-                decoded.rejected = *texture.rejection;
-                return decoded;
-            }
-            decoded.resource = texture.resource;
+            auto* memo = TableDescriptor(words, decoded.rejected);
+            if (memo == nullptr) return decoded;
+            decoded.resource = memo->resource;
+            decoded.projected = memo->projected;
             const auto& resource = decoded.resource;
             const auto shape = binding.imageShapes.at(element);
             const bool depthCompare = element < binding.imageDepthCompare.size() && binding.imageDepthCompare[element];
@@ -9129,7 +9179,7 @@ void ShaderResources::resolveImageTables() {
                 decoded.rejected = "AGC graphics: guest texture dimension disagrees with the table entry's image shape (shape " + std::to_string(static_cast<int>(shape)) + ", dimension " + std::to_string(static_cast<int>(resource.dimension)) + ")";
                 return decoded;
             }
-            decoded.guestBytes = SurfaceGuestBytes(resource);
+            decoded.guestBytes = memo->GuestBytes();
             if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.baseAddress), 1u)) {
                 decoded.rejected = "AGC graphics: the table entry's surface at 0x" + HexText(resource.baseAddress) + " (0x" + HexText(decoded.guestBytes) + " bytes) is not mapped at its base address";
                 return decoded;
@@ -9139,6 +9189,7 @@ void ShaderResources::resolveImageTables() {
         };
         struct SampledEntry {
             std::array<std::uint32_t, 8> words{};
+            TextureKeyWords projected{};
             GuestTextureResource resource{};
             std::uint64_t guestBytes = 0;
             VkComponentMapping components{};
@@ -9149,11 +9200,16 @@ void ShaderResources::resolveImageTables() {
             sampled.resource = decoded.resource;
             sampled.guestBytes = decoded.guestBytes;
             std::array<std::uint32_t, 8> narrowed{};
-            const auto sampledWords = firstLayerWords(words, binding.imageShapes.at(element), narrowed, true);
+            const auto sampledWords = decoded.firstLayer ? firstLayerWords(words, binding.imageShapes.at(element), narrowed, true) : words;
             std::copy(sampledWords.begin(), sampledWords.end(), sampled.words.begin());
+            sampled.projected = decoded.projected;
             if (sampledWords.data() != words.data()) {
-                sampled.resource = DecodeTextureResource(sampledWords);
-                sampled.guestBytes = SurfaceGuestBytes(sampled.resource);
+                std::string rejected;
+                auto* memo = TableDescriptor(sampledWords, rejected);
+                if (memo == nullptr) throw std::runtime_error(rejected);
+                sampled.resource = memo->resource;
+                sampled.guestBytes = memo->GuestBytes();
+                sampled.projected = memo->projected;
             }
             CompletePendingCpuWrites(context, sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes));
             if (sampled.resource.dccAddress != 0) CompletePendingCpuWrites(context, sampled.resource.dccAddress, DccKeyBytes(sampled.guestBytes));
@@ -9163,7 +9219,7 @@ void ShaderResources::resolveImageTables() {
         };
         const auto lookupSampled = [&](std::uint32_t element, const SampledEntry& sampled) {
             const VkImageViewType multisampleViewType = binding.imageShapes.at(element) == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            return cachedTableTexture(context, sampled.words, sampled.resource, sampled.components, sampled.guestBytes, sampled.depthCompare, multisampleViewType);
+            return cachedTableTexture(context, sampled.words, sampled.resource, sampled.components, sampled.guestBytes, sampled.depthCompare, multisampleViewType, &sampled.projected);
         };
         const auto resolveLive = [&](std::uint32_t element, std::span<const std::uint32_t> words) -> std::string {
             DecodedEntry decoded;
@@ -9223,7 +9279,7 @@ void ShaderResources::resolveImageTables() {
                     const auto decoded = decodeEntry(element, words);
                     if (!decoded.rejected.empty()) continue;
                     const auto sampled = prepareSampled(element, words, decoded);
-                    candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), sampled.resource.baseAddress, sampled.guestBytes});
+                    candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, false, &sampled.projected), sampled.resource.baseAddress, sampled.guestBytes});
                 } catch (const std::runtime_error&) {
                 }
             }
@@ -9630,13 +9686,13 @@ void ShaderResources::resolveImageTables() {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
-                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource), &sampled.projected), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     record(element).shareable = looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                     fresh.shareable &= record(element).shareable;
                 } else if (compareSkip && looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && sampled.guestBytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
-                    ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
+                    ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, false, &sampled.projected), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
                     compared.compared = true;
                     record(element) = std::move(compared);
                     liveEntry = true;

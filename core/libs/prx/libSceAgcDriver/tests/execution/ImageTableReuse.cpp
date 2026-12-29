@@ -144,6 +144,18 @@ public:
 #endif
     }
 
+    void Remap(std::size_t registered) {
+        KeepUnavailable();
+#ifdef _WIN32
+        GuestArena::GuestArenaCommit_nid_postfix(block, size, PAGE_READWRITE, size);
+#else
+        Require(mmap(block, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == block, "image table reuse: cannot remap the guest block");
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, size);
+#endif
+        GuestAllocations::Mutation().Add(block, registered, true, true, true);
+        registeredWithGuest = true;
+    }
+
     std::uint32_t* Table() const { return reinterpret_cast<std::uint32_t*>(block); }
     float* Texels(std::uint32_t texture) const { return reinterpret_cast<float*>(block + TexturesOffset + static_cast<std::size_t>(texture) * TextureBytes); }
 
@@ -517,6 +529,7 @@ void RunPendingWriteBack(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     const auto step = Since(before);
     Require(sampled == written, std::string("image table reuse: a table used while a dispatch's write-back was pending over an entry sampled ") + (sampled == old ? "the entry's old texels" : "neither the entry's old texels nor the written ones") + " (" + std::to_string(step.reused) + " reused and " + std::to_string(step.resolved) + " resolved tables in the step)");
     Expect(before, 3 - CpuWriteResolutions, CpuWriteResolutions + 1, "a write-back pending over an entry when its table is used again");
+    Require(Dispatch(device, result, 13) == written, "image table reuse: resolving the same descriptor after its pending write landed restored stale texels");
 }
 
 void RunViewedStore(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
@@ -1175,6 +1188,69 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     ExpectWrites(before, 0, 1, "a kept table whose textures were destroyed");
 }
 
+void RunTableDescriptorChanges(AgcDriver::VulkanDevice& device) {
+    GuestBlock table;
+    GuestBlock surface(UnimportableBytes);
+    for (std::uint32_t key = 0; key < Records; ++key) {
+        Fill(table, key, 0.25f);
+        SetRecord(table, key, key);
+        Keys[key] = key;
+    }
+    constexpr std::uint32_t Record = 13;
+    Fill(surface, Record, 0.5f);
+    SetRecord(table, Record, Record, &surface);
+    SetTableInputs(table, Records, Keys.data());
+    SetOutput(Output.data());
+    const auto shader = Compile(device, table);
+    const auto old = Row(surface.Texels(Record));
+    Require(Dispatch(device, shader, Record) == old, "image table reuse: the initial backing supplied the wrong texels");
+    Fill(surface, Record, 0.625f);
+    const auto updated = Row(surface.Texels(Record));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(updated != old && Dispatch(device, shader, Record) == updated, "image table reuse: unchanged descriptor words missed a CPU write");
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    Require(Dispatch(device, shader, Record) == updated, "image table reuse: unchanged descriptor words reused the evicted texture");
+    surface.Remap(UnimportableBytes);
+    Fill(surface, Record, 0.875f);
+    const auto current = Row(surface.Texels(Record));
+    Require(current != updated && Dispatch(device, shader, Record) == current, "image table reuse: unchanged descriptor words sampled the old backing after remap");
+    SetRecord(table, Record, Record);
+    const auto rewritten = Compile(device, table);
+    Require(Dispatch(device, rewritten, Record) == Row(table.Texels(Record)), "image table reuse: rewritten descriptor words sampled the previous surface");
+    Require(Dispatch(device, shader, Record) == current, "image table reuse: rewriting a record changed an earlier capture's descriptor");
+}
+
+void RunTableDescriptorCollision(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Slots = 8192;
+    constexpr auto Bytes = TexturesOffset + (Slots + 64u) * TextureBytes;
+    GuestBlock block(Bytes - 256u, Bytes);
+    std::array<std::uint32_t, Slots> occupied{};
+    for (std::uint32_t texture = 0; texture <= Slots; ++texture) {
+        const auto image = Image(block.Texels(texture));
+        std::uint64_t hash = 14695981039346656037ull;
+        for (const auto word : image) hash = (hash ^ word) * 1099511628211ull;
+        for (std::size_t i = image.size(); i < 8; ++i) hash *= 1099511628211ull;
+        auto& first = occupied[(hash ^ (hash >> 32u)) % Slots];
+        if (first == 0) {
+            first = texture + 1;
+            continue;
+        }
+        for (std::uint32_t key = 0; key < Records; ++key) {
+            const auto selected = key == 0 ? first - 1 : key == 1 ? texture : Slots + key;
+            Fill(block, selected, key == 1 ? 0.875f : 0.25f);
+            SetRecord(block, key, selected);
+            Keys[key] = key;
+        }
+        SetTableInputs(block, Records, Keys.data());
+        SetOutput(Output.data());
+        const auto shader = Compile(device, block);
+        Require(Dispatch(device, shader, 0) == Row(block.Texels(first - 1)), "image table reuse: the first of two colliding descriptors sampled the other texture");
+        Require(Dispatch(device, shader, 1) == Row(block.Texels(texture)), "image table reuse: the second of two colliding descriptors sampled the other texture");
+        return;
+    }
+    Require(false, "image table reuse: no colliding descriptors");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1273,6 +1349,8 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         RunTests(*device, block, stores);
         RunPendingWriteBack(*device, pending);
+        RunTableDescriptorChanges(*device);
+        RunTableDescriptorCollision(*device);
         RunViewedStore(*device, viewed, plain);
         if (!RunPatchedTableCarry(*device)) return VulkanTestSkipped;
         std::puts("image table reuse tests passed");
