@@ -197,7 +197,16 @@ public:
     };
     static ReuseLookupCounts TakeReuseLookupCounts();
     bool Released() const { return released.load(std::memory_order_acquire); }
-    void MarkReleased() { released.store(true, std::memory_order_release); }
+    void WatchRelease() {
+        releaseWatched.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    void MarkReleased() {
+        released.store(true, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (releaseWatched.load(std::memory_order_relaxed)) watchedReleases.fetch_add(1, std::memory_order_release);
+    }
+    static std::uint64_t WatchedReleases() { return watchedReleases.load(std::memory_order_acquire); }
 
 private:
     Texture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, VkComponentMapping components, std::span<const std::byte> snapshot, std::shared_ptr<Buffer> staging, bool depthCompare, bool layerRows, const VkClearColorValue* clear, std::optional<std::span<const std::uint32_t>> packedSlabs, std::span<const HostImportCopy> sources);
@@ -239,6 +248,8 @@ private:
     PerUseCopy perUseCopy = PerUseCopy::None;
     std::function<std::shared_ptr<Texture>()> reuseLookup;
     std::atomic<bool> released{false};
+    std::atomic<bool> releaseWatched{false};
+    inline static std::atomic<std::uint64_t> watchedReleases{0};
     bool copiedOnce = false;
     bool srgbExpand = false;
     GuestTextureResource sourceDescriptor{};

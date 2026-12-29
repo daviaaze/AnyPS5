@@ -3023,6 +3023,15 @@ void MultisampleTargetsHoldSamples(std::span<const std::pair<std::uint64_t, std:
     }
 }
 
+void MultisampleGuardsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over) {
+    Require(over.size() == ranges.size(), "a batched multisample guard query has another number of answers than ranges");
+    if (!anyGuarded().load(std::memory_order_acquire)) return;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto [begin, end] = ranges[index];
+        if (begin < end && mayOverlapGuarded(begin, end - begin)) over[index] = true;
+    }
+}
+
 std::uint64_t MultisampleGuardSerial() {
     return guardedGeneration().load(std::memory_order_acquire) + guardStateSerial().load(std::memory_order_acquire);
 }

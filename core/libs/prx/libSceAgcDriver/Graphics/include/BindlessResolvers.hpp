@@ -19,6 +19,7 @@ public:
     std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override;
     bool CollectForPresent(std::uint64_t address, std::size_t bytes) override;
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) override;
+    std::uint64_t WriteGeneration() override;
     std::uint64_t MappingSerial() override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
 };
@@ -33,6 +34,8 @@ public:
     bool Current(const BindlessResolution& resolution) override;
     void ScanProducers(std::span<BindlessProducerQuery> queries) override;
     std::optional<std::uint64_t> ProducerSerial() override;
+    void ScanProducerRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> pending) override;
+    std::optional<std::uint64_t> ReleaseEpoch() override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
 
 private:

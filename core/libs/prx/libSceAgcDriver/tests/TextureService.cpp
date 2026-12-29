@@ -594,6 +594,11 @@ public:
         }
         return true;
     }
+    bool proofs = false;
+    std::uint64_t WriteGeneration() override {
+        std::lock_guard lock(mutex);
+        return proofs ? generation : 0u;
+    }
     std::uint64_t MappingSerial() override {
         std::lock_guard lock(mutex);
         return mapping;
@@ -725,7 +730,15 @@ public:
 #endif
         return resolution;
     }
-    bool Current(const BindlessResolution&) override { return true; }
+    bool Current(const BindlessResolution& resolution) override { return !released.contains(resolution.owner); }
+    std::optional<std::uint64_t> ReleaseEpoch() override { return released.size(); }
+    void Release(std::uint32_t image) { released.insert(std::exchange(owners[image], std::make_shared<std::uint32_t>(image))); }
+    void ScanProducerRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> pending) override {
+        for (std::size_t index = 0; index < ranges.size(); ++index) pending[index] = HoldsProducer(ranges[index].first, ranges[index].second);
+    }
+    bool HoldsProducer(std::uint64_t begin, std::uint64_t end) const {
+        return (producer && begin <= *producer && *producer < end) || std::ranges::any_of(producers, [&](std::uint64_t address) { return begin <= address && address < end; });
+    }
     void ScanProducers(std::span<BindlessProducerQuery> queries) override {
         if (std::exchange(settleOnScan, false)) {
             producer.reset();
@@ -736,8 +749,7 @@ public:
                 const auto state = std::static_pointer_cast<std::uint32_t>(query.resolution->state);
                 ++(state != nullptr && Surface(*state) == query.begin ? ownerlessPrepared : ownerlessUnprepared);
             }
-            query.pending = (producer && query.begin <= *producer && *producer < query.end) ||
-                std::ranges::any_of(producers, [&](std::uint64_t address) { return query.begin <= address && address < query.end; });
+            query.pending = HoldsProducer(query.begin, query.end);
         }
     }
     std::optional<std::uint64_t> ProducerSerial() override { return producerSerial; }
@@ -774,6 +786,7 @@ public:
     std::uint64_t producerSerial = 0;
     std::uint64_t ownerlessPrepared = 0;
     std::uint64_t ownerlessUnprepared = 0;
+    std::set<std::shared_ptr<void>> released;
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
     bool settleOnScan = false;
@@ -1023,13 +1036,141 @@ void unstoredRefusalTests(const Device& device) {
     std::cout << "refused modes: stored when a shader reads them, prepared once\n";
 }
 
+void servedRangeTests(const Device& device) {
+    struct Served {
+        std::uint64_t proved = 0;
+        std::uint64_t opened = 0;
+        std::uint64_t checked = 0;
+        std::uint64_t stale = 0;
+        bool operator==(const Served&) const = default;
+    };
+    constexpr std::array<std::uint32_t, 7> Pictures{0u, 1u, 2u, 3u, 10u, 11u, 20u};
+    for (const bool proofs : {true, false}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        options.wholeSurfaceChecks = !proofs;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto& memory = *fixture.memory;
+        auto& resolver = *fixture.resolver;
+        memory.proofs = true;
+        for (std::uint32_t record = 0; record < Pictures.size(); ++record) {
+            fixture.records[record] = {Pictures[record], 7u, record, true};
+            fixture.write(record, false);
+        }
+        const std::array<std::uint64_t, 1> table{service.Register(fixture.Registration(0u, static_cast<std::uint32_t>(Pictures.size())))};
+        const auto expect = [&](Served wanted, const std::string& what, std::uint64_t whole = Pictures.size()) {
+            if (!proofs) wanted = {0u, 3u, whole, wanted.stale};
+            const auto before = service.Totals();
+            service.Serve(table, recorder);
+            const auto after = service.Totals();
+            const Served served{after.provedRanges - before.provedRanges, after.checkedRanges - before.checkedRanges, after.servedChecked - before.servedChecked, after.servedStale - before.servedStale};
+            const auto text = [](const Served& counts) { return std::to_string(counts.proved) + " ranges proved, " + std::to_string(counts.opened) + " checked, " + std::to_string(counts.checked) + " surfaces checked and " + std::to_string(counts.stale) + " stale"; };
+            Require(served == wanted, what + (proofs ? ": " : " without range proofs: ") + text(served) + ", expected " + text(wanted));
+            Require(!memory.onCollect, what + " did not reach the injected change");
+        };
+        const auto touch = [&](std::uint32_t image) { memory.Touch(resolver.Surface(image), 4u); };
+        const auto whileCollecting = [&](std::uint32_t image, bool single, std::function<void()> change) {
+            memory.watchedSurface = resolver.Surface(image);
+            memory.hookOnRetry = single;
+            memory.onCollect = [&memory, change = std::move(change)] {
+                memory.watchedSurface = 0u;
+                memory.hookOnRetry = false;
+                change();
+            };
+        };
+        expect({0u, 3u, 7u, 0u}, "first serve");
+        expect({3u, 0u, 0u, 0u}, "unchanged serve");
+
+        touch(1u);
+        expect({2u, 1u, 4u, 1u}, "serve after one surface was written");
+        expect({2u, 1u, 4u, 0u}, "serve after the written surface was replaced");
+        expect({3u, 0u, 0u, 0u}, "serve after its range was proved again");
+        touch(1u);
+        touch(20u);
+        expect({1u, 2u, 5u, 2u}, "serve after two ranges were written");
+        expect({1u, 2u, 5u, 0u}, "serve after both surfaces were replaced");
+
+        const auto awaited = fixture.Key(4u);
+        resolver.producer = resolver.Surface(10u);
+        expect({2u, 1u, 2u, 1u}, "serve while a surface has a pending producer");
+        Require(service.Find(awaited).value().fault != 0u, "a pending producer left the image visible");
+        expect({0u, 3u, 6u, 0u}, "serve while a refused surface waits for its producer", 6u);
+        expect({2u, 1u, 1u, 0u}, "second serve while a refused surface waits for its producer", 6u);
+        resolver.producer.reset();
+        expect({2u, 1u, 1u, 1u}, "serve after the producer finished", 6u);
+        Require(service.Find(awaited).value().fault == 0u, "the image whose producer finished stayed refused");
+        expect({2u, 1u, 2u, 0u}, "serve after the image resolved again");
+        expect({3u, 0u, 0u, 0u}, "serve with every range proved again");
+
+        resolver.Release(2u);
+        expect({0u, 3u, 7u, 1u}, "serve after a texture was released");
+        expect({2u, 1u, 4u, 0u}, "serve after the released texture was replaced");
+        memory.Remap();
+        expect({0u, 3u, 7u, 0u}, "serve after the mapping changed");
+        expect({3u, 0u, 0u, 0u}, "serve after the mapping settled");
+
+        touch(3u);
+        Advance(recorder);
+        service.Revalidate(recorder);
+        expect({2u, 1u, 4u, 0u}, "serve after present replaced a written surface");
+        expect({3u, 0u, 0u, 0u}, "second serve after present replaced a written surface");
+
+        memory.watchedSurface = resolver.Surface(1u);
+        memory.hookOnRetry = true;
+        expect({2u, 1u, 4u, 0u}, "serve that could not collect a range");
+        expect({2u, 1u, 4u, 0u}, "second serve that could not collect a range");
+        memory.watchedSurface = 0u;
+        memory.hookOnRetry = false;
+        expect({2u, 1u, 4u, 0u}, "serve that collects the range again");
+        expect({3u, 0u, 0u, 0u}, "serve after the range was collected");
+
+        whileCollecting(0u, false, [&] { touch(20u); });
+        expect({2u, 1u, 1u, 1u}, "serve while a later range was written");
+        expect({2u, 1u, 1u, 0u}, "serve after the later range was replaced");
+        whileCollecting(20u, true, [&] { touch(1u); });
+        expect({2u, 1u, 4u, 1u}, "serve while a collected range was written");
+        expect({2u, 1u, 4u, 0u}, "serve after the collected range was replaced");
+        whileCollecting(0u, false, [&] {
+            memory.Unmap(resolver.Surface(11u), TextureService::PageBytes);
+            service.Revalidate(recorder);
+            Require(!service.Find(fixture.Key(5u)).has_value(), "present kept an entry whose surface was unmapped");
+        });
+        expect({0u, 3u, 6u, 0u}, "serve while an entry was removed", 6u);
+        memory.Remap();
+        expect({0u, 3u, 7u, 0u}, "serve after the removed entry came back");
+        expect({3u, 0u, 0u, 0u}, "second serve after the removed entry came back");
+
+        fixture.records[6u] = {21u, 7u, 50u, true};
+        fixture.write(6u, true);
+        expect({0u, 3u, 7u, 0u}, "serve after a record named another surface");
+        expect({3u, 0u, 0u, 0u}, "second serve after a record named another surface");
+        recorder.Sync();
+    }
+    std::cout << "served ranges: checked again when written, uncollected, awaiting a producer, remapped or without one of its textures\n";
+}
+
 struct WalkStep {
     std::array<std::uint64_t, 9> counts{};
     std::vector<std::uint8_t> entries;
     bool operator==(const WalkStep&) const = default;
 };
 
-std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, bool lazyModeRefusals) {
+struct WalkMode {
+    bool wholeTables = false;
+    bool wholeSurfaces = false;
+    bool lazyRefusals = false;
+};
+
+struct Walk {
+    std::vector<WalkStep> steps;
+    std::uint64_t proved = 0;
+};
+
+Walk randomWalk(const Device& device, const WalkMode& mode) {
     using Access = AgcDriver::Graphics::TextureServiceTestAccess;
     constexpr std::uint32_t Span = 160u;
     constexpr std::uint32_t SurfaceCount = 48u;
@@ -1043,14 +1184,18 @@ std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, boo
     options.worker = false;
     options.budgetBytes = 32u * TextureService::PageBytes;
     options.idleSubmits = 2u;
-    options.wholeTableWalks = wholeTableWalks;
-    if (lazyModeRefusals) options.eagerRefusalRecords = 0u;
+    options.wholeTableWalks = mode.wholeTables;
+    options.wholeSurfaceChecks = mode.wholeSurfaces;
+    if (mode.lazyRefusals) options.eagerRefusalRecords = 0u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    fixture.resolver->dcc = {3u, 11u, 30u};
+    fixture.memory->proofs = true;
+    fixture.resolver->dcc = {3u, 15u, 30u};
+    fixture.resolver->placed = {{12u, {fixture.resolver->Surface(12u), 3u * TextureService::PageBytes}}, {19u, {fixture.resolver->Surface(18u) + TextureService::PageBytes / 2u, TextureService::PageBytes}}};
     std::mt19937 random(0x51ab1eu);
     const auto pick = [&](std::uint32_t limit) { return static_cast<std::uint32_t>(random() % limit); };
-    const auto drawn = [&] { return Record{pick(SurfaceCount), Modes[pick(static_cast<std::uint32_t>(Modes.size()))], pick(3u), true}; };
+    const auto surface = [&] { const auto value = pick(SurfaceCount); return value + value / 4u * 2u; };
+    const auto drawn = [&] { return Record{surface(), Modes[pick(static_cast<std::uint32_t>(Modes.size()))], pick(3u), true}; };
     const auto keyOf = [](const Record& record, std::uint32_t use) { return Abi::MakeKey(Descriptor(record.image, record.mode, record.salt), InterfaceId + use, 0u); };
     for (std::uint32_t record = 0; record < Span; ++record) {
         fixture.records[record] = drawn();
@@ -1061,9 +1206,9 @@ std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, boo
     std::vector<DeviceImageKeys::Key> awaited;
     std::vector<WalkStep> steps;
     for (std::uint32_t step = 0; step < Steps; ++step) {
-        const auto action = pick(10u);
+        const auto action = pick(12u);
         const auto use = pick(2u);
-        const auto image = pick(SurfaceCount);
+        const auto image = surface();
         const auto key = action == 5u ? keyOf(fixture.records[pick(Span)], use) : keyOf(drawn(), use);
         if (action < 4u) {
             for (auto count = pick(6u) + 1u; count != 0u; --count) {
@@ -1086,10 +1231,12 @@ std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, boo
             fixture.resolver->producers.clear();
             if (use == 0u) fixture.resolver->producers.insert(fixture.resolver->Surface(image));
             ++fixture.resolver->producerSerial;
-        } else if (use == 0u) {
+        } else if (action == 9u && use == 0u) {
             fixture.memory->Unmap(fixture.resolver->Surface(image), TextureService::PageBytes);
-        } else {
+        } else if (action == 9u) {
             fixture.memory->Remap();
+        } else if (action == 10u) {
+            fixture.resolver->Release(image);
         }
         std::vector<std::uint64_t> served;
         for (const auto id : tables) {
@@ -1112,27 +1259,40 @@ std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, boo
     }
     recorder.Sync();
     recorder.FlushDeferredReleases();
-    return steps;
+    return {std::move(steps), service.Totals().provedRanges};
 }
 
 void randomWalkTests(const Device& device) {
     constexpr std::array<const char*, 9> Names{"created", "refused", "served-checked", "served-stale", "refreshed", "revalidated", "stale", "evicted", "retired"};
-    for (const bool lazy : {false, true}) {
-        const auto wanted = randomWalk(device, true, lazy);
-        const auto walked = randomWalk(device, false, lazy);
-        for (std::size_t step = 0; step < wanted.size(); ++step) {
-            if (walked[step] == wanted[step]) continue;
-            std::string what = "random step " + std::to_string(step) + (lazy ? " without stored refusals" : "") + " differs from the walk of whole tables:";
-            for (std::size_t index = 0; index < Names.size(); ++index) what += std::string(" ") + Names[index] + " " + std::to_string(walked[step].counts[index]) + "/" + std::to_string(wanted[step].counts[index]);
-            for (std::size_t index = 0; index < wanted[step].entries.size(); ++index) {
-                if (walked[step].entries[index] != wanted[step].entries[index]) what += ", record " + std::to_string(index / 2u) + " use " + std::to_string(index % 2u) + " " + std::to_string(walked[step].entries[index]) + "/" + std::to_string(wanted[step].entries[index]);
+    constexpr std::size_t ServedChecked = 2u;
+    const auto compare = [&](const Walk& walked, const Walk& wanted, const std::string& how) {
+        for (std::size_t step = 0; step < wanted.steps.size(); ++step) {
+            const auto& [counts, entries] = walked.steps[step];
+            const auto& whole = wanted.steps[step];
+            if (walked.steps[step] == whole) continue;
+            std::string what = "random step " + std::to_string(step) + how + " differs from the walk of whole tables:";
+            for (std::size_t index = 0; index < Names.size(); ++index) what += std::string(" ") + Names[index] + " " + std::to_string(counts[index]) + "/" + std::to_string(whole.counts[index]);
+            for (std::size_t index = 0; index < whole.entries.size(); ++index) {
+                if (entries[index] != whole.entries[index]) what += ", record " + std::to_string(index / 2u) + " use " + std::to_string(index % 2u) + " " + std::to_string(entries[index]) + "/" + std::to_string(whole.entries[index]);
             }
             throw std::runtime_error(what);
         }
-        const auto& last = wanted.back().counts;
-        Require(std::ranges::all_of(last, [](std::uint64_t count) { return count != 0u; }), "the random walk left a transition out");
+    };
+    for (const bool lazy : {false, true}) {
+        const std::string refusals = lazy ? " without stored refusals" : "";
+        auto wanted = randomWalk(device, {true, true, lazy});
+        Require(std::ranges::all_of(wanted.steps.back().counts, [](std::uint64_t count) { return count != 0u; }), "the random walk left a transition out");
+        compare(randomWalk(device, {false, true, lazy}), wanted, refusals);
+        auto ranged = randomWalk(device, {false, false, lazy});
+        const auto checked = ranged.steps.back().counts[ServedChecked];
+        const auto every = wanted.steps.back().counts[ServedChecked];
+        Require(wanted.proved == 0u && ranged.proved != 0u && checked < every, "the random walk proved no range");
+        for (auto* walk : {&wanted, &ranged}) {
+            for (auto& step : walk->steps) step.counts[ServedChecked] = 0u;
+        }
+        compare(ranged, wanted, " with proved ranges" + refusals);
+        std::cout << "random tables" << refusals << ": reading only rewritten records matches the walk of whole tables, " << ranged.proved << " ranges proved, " << checked << " of " << every << " surfaces checked\n";
     }
-    std::cout << "random tables: reading only rewritten records matches the walk of whole tables\n";
 }
 
 void serviceTests(const Device& device) {
@@ -4631,6 +4791,7 @@ int main(int argc, char** argv) {
             const Device software(SoftwareLookup::InstanceProc);
             tableNameTests(software);
             unstoredRefusalTests(software);
+            servedRangeTests(software);
             randomWalkTests(software);
             return 0;
         }

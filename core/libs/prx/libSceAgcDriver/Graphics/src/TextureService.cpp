@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <ranges>
 #include <stdexcept>
 #include <string_view>
@@ -193,6 +194,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     options.idleSubmits = EnvironmentNumber("APS5_BINDLESS_IDLE_SUBMITS", options.idleSubmits);
     options.keepPresents = std::max<std::uint64_t>(1u, EnvironmentNumber("APS5_BINDLESS_KEEP_PRESENTS", options.keepPresents));
     options.wholeTableWalks = std::getenv("APS5_NO_BINDLESS_DIFF") != nullptr;
+    options.wholeSurfaceChecks = std::getenv("APS5_NO_SERVED_RANGES") != nullptr;
     if (std::getenv("APS5_NO_LAZY_REFUSALS") == nullptr) options.eagerRefusalRecords = EagerRefusalRecords;
     return options;
 }
@@ -769,6 +771,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     if (refusal.empty() && !modeRefusal && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
         auto& kept = found->second.resolution;
+        if (fresh.generation < kept.generation) ++weakenedEpoch;
         kept.generation = fresh.generation;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
@@ -870,6 +873,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, retryProducer};
     const bool wasRetiring = retiring.erase(key) != 0u;
     const auto& current = found->second;
+    if (current.resolution.generation < old.generation) ++weakenedEpoch;
     const bool hasSurface = current.HasSurface();
     if (hadSurface != hasSurface || (hasSurface && (wasRetiring || old.address != current.resolution.address || old.bytes != current.resolution.bytes))) {
         ++liveSurfaceEpoch;
@@ -1317,17 +1321,13 @@ bool TextureService::pendingNow(const DeviceImageKeys::Key& key, bool pending) {
 void TextureService::listSurfaces(Tracked& tracked) {
     const bool named = namesCurrent(tracked);
     if (tracked.surfaceEpoch == liveSurfaceEpoch || (named && tracked.namedSurfaceEpoch == namedSurfaceEpoch)) return;
-    tracked.surfaceKeys.clear();
-    tracked.surfaceEntries.clear();
-    tracked.surfaces.clear();
+    const auto list = std::make_shared<SurfaceList>();
     ++listPass;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     const auto addEntry = [&](KeyedEntry& found) {
         auto& [key, entry] = found;
         if (!entry.HasSurface() || std::exchange(entry.listed, listPass) == listPass) return;
-        tracked.surfaceKeys.push_back(key);
-        tracked.surfaceEntries.push_back(&entry);
-        ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
+        list->keys.push_back(key);
+        list->entries.push_back(&entry);
     };
     const auto addSurface = [&](const DeviceImageKeys::Key& key) {
         if (const auto found = entries.find(key); found != entries.end()) addEntry(*found);
@@ -1348,58 +1348,110 @@ void TextureService::listSurfaces(Tracked& tracked) {
             }
         }
     }
-    tracked.projectedSurfaces = tracked.surfaceKeys.size();
+    tracked.projectedSurfaces = list->keys.size();
     for (const auto& key : missedKeys) {
         if (std::ranges::any_of(tracked.registration.uses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) addSurface(key);
     }
-    std::sort(ranges.begin(), ranges.end());
-    for (const auto& range : ranges) {
-        if (!tracked.surfaces.empty() && range.first <= tracked.surfaces.back().second) tracked.surfaces.back().second = std::max(tracked.surfaces.back().second, range.second);
-        else tracked.surfaces.push_back(range);
+    auto& order = list->order;
+    order.resize(list->entries.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::sort(order, {}, [&](std::size_t index) { return list->entries[index]->resolution.address; });
+    for (std::size_t position = 0; position < order.size(); ++position) {
+        const auto& resolution = list->entries[order[position]]->resolution;
+        const auto end = resolution.address + resolution.bytes;
+        if (!list->ranges.empty() && resolution.address <= list->ranges.back().second) {
+            list->ranges.back().second = std::max(list->ranges.back().second, end);
+            continue;
+        }
+        list->ranges.emplace_back(resolution.address, end);
+        list->firsts.push_back(position);
     }
+    list->firsts.push_back(order.size());
+    totals.surfacesListed += list->keys.size();
+    tracked.proofs.assign(list->ranges.size(), 0u);
+    tracked.surfaceList = list;
+    tracked.perUseEpoch = ~std::uint64_t{0};
     tracked.surfaceEpoch = liveSurfaceEpoch;
     tracked.namedSurfaceEpoch = named ? namedSurfaceEpoch : ~std::uint64_t{0};
     ++totals.surfaceRebuilds;
-    totals.surfacesListed += tracked.surfaceKeys.size();
 }
 
 void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock& lock) {
     listSurfaces(tracked);
-    if (tracked.surfaceKeys.empty()) return;
-    const auto surfaces = tracked.surfaces;
-    const auto keys = tracked.surfaceKeys;
-    auto located = tracked.surfaceEntries;
-    auto locatedLiveEpoch = liveSurfaceEpoch;
+    const auto list = tracked.surfaceList;
+    if (list == nullptr || list->keys.empty()) return;
+    const auto& keys = list->keys;
+    const auto& ranges = list->ranges;
+    const auto liveEpoch = liveSurfaceEpoch;
+    const auto generation = options.wholeSurfaceChecks ? 0u : memory->WriteGeneration();
+    const auto released = generation != 0u ? resolver->ReleaseEpoch() : std::nullopt;
+    const ProofEpochs epochs{weakenedEpoch, released.value_or(0u), memory->MappingSerial()};
+    if (!released.has_value() || tracked.proofEpochs != epochs) {
+        std::ranges::fill(tracked.proofs, 0u);
+        tracked.proofEpochs = epochs;
+    }
+    const auto steady = [&] { return tracked.surfaceList == list && liveSurfaceEpoch == liveEpoch; };
+    auto locatedLiveEpoch = liveEpoch;
     auto locatedEntryEpoch = surfaceEpoch;
-    bool lookedUp = false;
+    std::vector<Entry*> relocated;
+    std::span<Entry* const> located = list->entries;
     const auto relock = [&] {
         lock.lock();
-        if (locatedLiveEpoch == liveSurfaceEpoch && (!lookedUp || locatedEntryEpoch == surfaceEpoch)) return;
+        if (locatedLiveEpoch == liveSurfaceEpoch && (relocated.empty() || locatedEntryEpoch == surfaceEpoch)) return;
+        relocated.resize(keys.size());
         for (std::size_t index = 0; index < keys.size(); ++index) {
             const auto found = entries.find(keys[index]);
-            located[index] = found == entries.end() ? nullptr : &found->second;
+            relocated[index] = found == entries.end() ? nullptr : &found->second;
         }
         locatedLiveEpoch = liveSurfaceEpoch;
         locatedEntryEpoch = surfaceEpoch;
-        lookedUp = true;
+        located = relocated;
         ++totals.surfaceLookups;
     };
     std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
+    std::vector<std::uint8_t> collected(ranges.size());
     lock.unlock();
-    for (const auto& [begin, end] : surfaces) {
-        if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto [begin, end] = ranges[index];
+        collected[index] = memory->Collect(begin, static_cast<std::size_t>(end - begin)) != 0u;
+        if (!collected[index]) uncollected.emplace_back(begin, end);
     }
     relock();
+    std::vector<std::size_t> proved;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> provedRanges;
+    if (steady()) {
+        for (std::size_t index = 0; index < ranges.size(); ++index) {
+            if (tracked.proofs[index] == 0u || !collected[index]) continue;
+            proved.push_back(index);
+            provedRanges.push_back(ranges[index]);
+        }
+    }
+    std::vector<std::uint8_t> holds(ranges.size());
+    if (!proved.empty()) {
+        const auto pending = std::make_unique<bool[]>(proved.size());
+        resolver->ScanProducerRanges(provedRanges, std::span<bool>(pending.get(), proved.size()));
+        for (std::size_t index = 0; index < proved.size(); ++index) {
+            const auto [begin, end] = provedRanges[index];
+            holds[proved[index]] = !pending[index] && memory->Unchanged(begin, static_cast<std::size_t>(end - begin), tracked.proofs[proved[index]]);
+        }
+    }
+    std::vector<std::size_t> opened;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        if (!holds[index]) opened.push_back(index);
+    }
+    totals.provedRanges += ranges.size() - opened.size();
+    totals.checkedRanges += opened.size();
+    if (opened.empty()) return;
+    const auto entriesOf = [&](std::size_t range) { return std::span(list->order).subspan(list->firsts[range], list->firsts[range + 1u] - list->firsts[range]); };
     if (!uncollected.empty()) {
         std::set<std::pair<std::uint64_t, std::uint64_t>> exact;
-        for (const auto* entry : located) {
-            if (entry == nullptr) continue;
-            const auto& resolution = entry->resolution;
-            const auto begin = resolution.address;
-            const auto end = begin + resolution.bytes;
-            if (begin == end) continue;
-            if (std::ranges::any_of(uncollected, [&](const auto& range) { return begin < range.second && range.first < end; }))
-                exact.emplace(begin, end);
+        for (const auto range : opened) {
+            if (collected[range]) continue;
+            for (const auto index : entriesOf(range)) {
+                if (located[index] == nullptr || located[index]->resolution.bytes == 0u) continue;
+                const auto& resolution = located[index]->resolution;
+                exact.emplace(resolution.address, resolution.address + resolution.bytes);
+            }
         }
         uncollected.clear();
         lock.unlock();
@@ -1408,23 +1460,37 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         }
         relock();
     }
-    scanProducers(located);
+    std::vector<Entry*> scanned;
+    for (const auto range : opened) {
+        for (const auto index : entriesOf(range)) scanned.push_back(located[index]);
+    }
+    scanProducers(scanned);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
-    for (std::size_t index = 0; index < keys.size(); ++index) {
-        if (located[index] == nullptr) continue;
-        const auto& key = keys[index];
-        const auto& entry = *located[index];
-        const auto& resolution = entry.resolution;
-        if (entry.retryProducer) {
-            if (!entry.producerPending) stale.emplace_back(key, false);
-            continue;
+    for (const auto range : opened) {
+        bool clean = collected[range] != 0u && released.has_value() && steady();
+        for (const auto index : entriesOf(range)) {
+            const auto* entry = located[index];
+            if (entry == nullptr) {
+                clean = false;
+                continue;
+            }
+            const auto& resolution = entry->resolution;
+            if (entry->retryProducer) {
+                clean = false;
+                if (!entry->producerPending) stale.emplace_back(keys[index], false);
+                continue;
+            }
+            if (resolution.owner == nullptr || resolution.bytes == 0u) {
+                clean = false;
+                continue;
+            }
+            ++totals.servedChecked;
+            const bool reached = !std::ranges::binary_search(uncollected, std::pair{resolution.address, resolution.address + resolution.bytes});
+            if (!entry->producerPending && reached && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
+            clean = false;
+            stale.emplace_back(keys[index], entry->producerPending);
         }
-        if (resolution.owner == nullptr || resolution.bytes == 0u) continue;
-        ++totals.servedChecked;
-        const auto range = std::pair{resolution.address, resolution.address + resolution.bytes};
-        const bool collected = !std::ranges::binary_search(uncollected, range);
-        if (!entry.producerPending && collected && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
-        stale.emplace_back(key, entry.producerPending);
+        if (tracked.surfaceList == list) tracked.proofs[range] = clean ? generation : 0u;
     }
     for (const auto& [key, pending] : stale) {
         if (!entries.contains(key)) continue;
@@ -1522,9 +1588,14 @@ void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Record
             }
             if (namesCurrent(tracked)) {
                 listSurfaces(tracked);
-                for (std::size_t index = 0; index < tracked.projectedSurfaces; ++index) {
-                    if (tracked.surfaceEntries[index]->resolution.perUse) keys.insert(tracked.surfaceKeys[index]);
+                if (tracked.perUseEpoch != perUseEpoch) {
+                    tracked.perUse.clear();
+                    for (std::size_t index = 0; index < tracked.projectedSurfaces; ++index) {
+                        if (tracked.surfaceList->entries[index]->resolution.perUse) tracked.perUse.push_back(tracked.surfaceList->keys[index]);
+                    }
+                    tracked.perUseEpoch = perUseEpoch;
                 }
+                keys.insert(tracked.perUse.begin(), tracked.perUse.end());
                 continue;
             }
             if (tracked.perUseEpoch != perUseEpoch) {
@@ -2070,8 +2141,9 @@ void TextureService::hostBytes(Counts& counts) const {
     counts.tableHostBytes = 0;
     std::set<const BindlessUse*> accountedUses;
     for (const auto& [id, tracked] : tables) {
-        counts.tableHostBytes += sizeof(tracked) + vectorBytes(tracked.words) + vectorBytes(tracked.pageGenerations) + vectorBytes(tracked.pending) + vectorBytes(tracked.surfaceKeys) + vectorBytes(tracked.surfaceEntries);
-        counts.tableHostBytes += vectorBytes(tracked.surfaces) + vectorBytes(tracked.perUse) + vectorBytes(tracked.rewritten) + vectorBytes(tracked.named);
+        counts.tableHostBytes += sizeof(tracked) + vectorBytes(tracked.words) + vectorBytes(tracked.pageGenerations) + vectorBytes(tracked.pending) + vectorBytes(tracked.proofs);
+        counts.tableHostBytes += vectorBytes(tracked.perUse) + vectorBytes(tracked.rewritten) + vectorBytes(tracked.named);
+        if (const auto& list = tracked.surfaceList; list != nullptr) counts.tableHostBytes += sizeof(*list) + vectorBytes(list->keys) + vectorBytes(list->entries) + vectorBytes(list->ranges) + vectorBytes(list->order) + vectorBytes(list->firsts);
         const auto& uses = tracked.registration.uses;
         if (accountedUses.insert(uses.data()).second) counts.tableHostBytes += uses.size() * sizeof(BindlessUse);
     }
@@ -2118,8 +2190,8 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
     char text[2048];
     std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped), kept recent %llu (APS5_BINDLESS_KEEP_RECENT %s, %llu presents)",
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.keptRecent, reported.keptRecent), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent) ? "set" : "unset", static_cast<unsigned long long>(options.keepPresents));
-    char names[256];
-    std::snprintf(names, sizeof(names), ", names: %llu whole tables, %llu changed records, %llu surface lists (%llu surfaces), %llu mode refusals not stored", delta(now.boundTables, reported.boundTables), delta(now.boundRecords, reported.boundRecords), delta(now.surfaceRebuilds, reported.surfaceRebuilds), delta(now.surfacesListed, reported.surfacesListed), delta(now.unstoredRefusals, reported.unstoredRefusals));
+    char names[320];
+    std::snprintf(names, sizeof(names), ", names: %llu whole tables, %llu changed records, %llu surface lists (%llu surfaces), %llu mode refusals not stored, served ranges: %llu proved, %llu checked", delta(now.boundTables, reported.boundTables), delta(now.boundRecords, reported.boundRecords), delta(now.surfaceRebuilds, reported.surfaceRebuilds), delta(now.surfacesListed, reported.surfacesListed), delta(now.unstoredRefusals, reported.unstoredRefusals), delta(now.provedRanges, reported.provedRanges), delta(now.checkedRanges, reported.checkedRanges));
     reported = now;
     return std::string(text) + names;
 }

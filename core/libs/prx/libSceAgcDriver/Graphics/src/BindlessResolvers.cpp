@@ -113,6 +113,10 @@ bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, st
     return generation != 0 && GuestMemory::UnchangedSince(address, bytes, generation);
 }
 
+std::uint64_t GuestBindlessMemory::WriteGeneration() {
+    return GuestMemory::WriteGeneration();
+}
+
 std::uint64_t GuestBindlessMemory::MappingSerial() {
     return GuestMemory::ForgetSerial();
 }
@@ -231,6 +235,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     Require(state != nullptr, "a bindless entry reached commit without its prepared state");
     auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare);
     Require(texture != nullptr, "the texture cache returned no texture for a bindless entry");
+    texture->WatchRelease();
     BindlessResolution resolution;
     resolution.view = state->firstLayer ? texture->FirstLayerView() : texture->View();
     Require(resolution.view != VK_NULL_HANDLE, "a bindless entry's texture has no view of the shape its mode reads");
@@ -326,6 +331,27 @@ void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> quer
 
 std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
     return StorageTexture::PendingSerial() + DepthProducerSerial() + MultisampleGuardSerial();
+}
+
+void DriverBindlessResolver::ScanProducerRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> pending) {
+    std::vector<StorageTexture::PendingQuery> stores;
+    std::vector<DepthResultsQuery> depth;
+    stores.reserve(ranges.size());
+    depth.reserve(ranges.size());
+    for (const auto& [begin, end] : ranges) {
+        stores.push_back({begin, end, nullptr, nullptr, false});
+        depth.push_back({begin, end, nullptr, false});
+    }
+    static_cast<void>(StorageTexture::ScanPending(stores));
+    DepthSurfacesPendingResultsOverlap(depth);
+    std::ranges::fill(pending, false);
+    HostWrittenDepthGuardsOverlap(ranges, pending);
+    MultisampleGuardsOver(ranges, pending);
+    for (std::size_t index = 0; index < ranges.size(); ++index) pending[index] = pending[index] || stores[index].overlaps || depth[index].over;
+}
+
+std::optional<std::uint64_t> DriverBindlessResolver::ReleaseEpoch() {
+    return Texture::WatchedReleases();
 }
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {

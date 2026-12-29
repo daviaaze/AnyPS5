@@ -94,6 +94,11 @@ public:
     virtual bool Current(const BindlessResolution& resolution) = 0;
     virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
     virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
+    virtual void ScanProducerRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> pending) {
+        static_cast<void>(ranges);
+        for (auto& item : pending) item = true;
+    }
+    virtual std::optional<std::uint64_t> ReleaseEpoch() { return std::nullopt; }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
@@ -107,6 +112,7 @@ public:
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
     virtual bool CollectForPresent(std::uint64_t address, std::size_t bytes) { return Collect(address, bytes) != 0u; }
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
+    virtual std::uint64_t WriteGeneration() { return 0u; }
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
 };
@@ -135,6 +141,7 @@ public:
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
         bool wholeTableWalks = false;
+        bool wholeSurfaceChecks = false;
         std::uint32_t eagerRefusalRecords = std::numeric_limits<std::uint32_t>::max();
     };
 
@@ -164,6 +171,8 @@ public:
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::uint64_t provedRanges = 0;
+        std::uint64_t checkedRanges = 0;
         std::uint64_t surfaceRebuilds = 0;
         std::uint64_t surfaceLookups = 0;
         std::uint64_t refreshed = 0;
@@ -254,6 +263,19 @@ private:
         KeyedEntry* entry = nullptr;
         bool operator==(const NamedEntry& other) const { return position == other.position && entry == other.entry; }
     };
+    struct SurfaceList {
+        std::vector<DeviceImageKeys::Key> keys;
+        std::vector<Entry*> entries;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        std::vector<std::size_t> order;
+        std::vector<std::size_t> firsts;
+    };
+    struct ProofEpochs {
+        std::uint64_t weakened = 0;
+        std::uint64_t released = 0;
+        std::uint64_t mapping = 0;
+        bool operator==(const ProofEpochs& other) const = default;
+    };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -270,9 +292,9 @@ private:
         std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
-        std::vector<DeviceImageKeys::Key> surfaceKeys;
-        std::vector<Entry*> surfaceEntries;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaces;
+        std::shared_ptr<const SurfaceList> surfaceList;
+        std::vector<std::uint64_t> proofs;
+        ProofEpochs proofEpochs;
         std::size_t projectedSurfaces = 0;
         std::uint64_t namedSurfaceEpoch = ~std::uint64_t{0};
         std::vector<std::uint32_t> rewritten;
@@ -400,6 +422,7 @@ private:
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t liveSurfaceEpoch = 0;
     std::uint64_t namedSurfaceEpoch = 0;
+    std::uint64_t weakenedEpoch = 0;
     std::uint64_t listPass = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
