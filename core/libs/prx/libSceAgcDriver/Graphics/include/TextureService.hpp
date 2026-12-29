@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
+#include "ImageTableAbi.hpp"
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -56,6 +57,9 @@ struct BindlessPrepared {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<void> state;
+    std::optional<ShaderRecompiler::ImageTableAbi::PoisonReason> modeRefusal;
+
+    bool Refused() const { return modeRefusal.has_value() || !refusal.empty(); }
 };
 
 struct BindlessResolution {
@@ -84,6 +88,7 @@ class BindlessResolver {
 public:
     virtual ~BindlessResolver() = default;
     virtual BindlessPrepared Prepare(const DeviceImageKeys::Key& key) = 0;
+    virtual std::string DescribeModeRefusal(const DeviceImageKeys::Key&) { return "the T# matches no runtime mode of its image interface"; }
     virtual BindlessResolution Commit(const BindlessPrepared& prepared) = 0;
     virtual bool Current(const BindlessResolution& resolution) = 0;
     virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
@@ -293,6 +298,7 @@ private:
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
+    std::uint32_t refuseMode(const BindlessPrepared& prepared);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
     void reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
@@ -347,6 +353,7 @@ private:
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
+    std::set<ShaderRecompiler::ImageTableAbi::PoisonReason> reportedModeRefusals;
     std::uint32_t cappedRejection = 0;
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
@@ -356,6 +363,7 @@ private:
     std::uint64_t mappingSerial = 0;
     std::uint64_t refusalMappingSerial = 0;
     std::uint64_t surfaceEpoch = 0;
+    std::uint64_t liveSurfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
     std::uint64_t fallbackBytes = 0;

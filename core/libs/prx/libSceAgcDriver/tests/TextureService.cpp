@@ -3058,6 +3058,59 @@ void driverTests(const Device& device) {
         std::cout << "driver resolver: " << compared << " primed entries match the old resolver (same cached texture, same runtime mode), " << counts.imageSlots << " heap slots, unmapped T# refused, null records are null-slot entries\n";
     }
     {
+        constexpr std::uint32_t Refused = TextureService::MaxRejectionDetails + 6u;
+        constexpr std::uint32_t InvalidType = 2u;
+        std::vector<std::uint32_t> records((Refused + 1u) * 8u);
+        const auto valid = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide);
+        auto invalid = valid;
+        invalid[3] = (invalid[3] & 0x0fffffffu) | (InvalidType << 28u);
+        ShaderRecompiler::DescriptorValue candidate{};
+        candidate.dwordCount = static_cast<std::uint32_t>(invalid.size());
+        std::copy(invalid.begin(), invalid.end(), candidate.dwords.begin());
+        Require(!ResourceMaterializer::TryRuntimeImageMode(image, candidate, modes).mode, "the fixture's invalid image type matches a runtime mode");
+        for (std::uint32_t index = 0; index < Refused; ++index) {
+            auto descriptor = invalid;
+            descriptor[0] += index;
+            std::copy(descriptor.begin(), descriptor.end(), records.begin() + index * 8u);
+        }
+        std::copy(valid.begin(), valid.end(), records.begin() + Refused * 8u);
+        TextureService::Options options;
+        options.worker = false;
+        auto memory = std::make_shared<HostMemory>();
+        BindlessTable modesTable(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+        TextureService service(modesTable, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), memory, options);
+        const std::array ids{service.Register(BindlessTableRegistration{reinterpret_cast<std::uint64_t>(records.data()), Refused + 1u, 32u, {BindlessUse{Interface, 0u, {}}}})};
+        service.Serve(ids, recorder);
+        std::vector<std::uint32_t> faults;
+        std::set<std::uint32_t> named;
+        for (std::uint32_t index = 0; index < Refused; ++index) {
+            const std::span<const std::uint32_t, 8> descriptor(records.data() + index * 8u, 8u);
+            const auto value = service.Find(Abi::MakeKey(descriptor, Interface, 0u));
+            Require(value.has_value() && value->fault != 0u, "a descriptor outside the runtime modes was not refused");
+            faults.push_back(value->fault);
+            const auto reason = service.Rejection(value->fault).value_or("");
+            if (reason.find("suppressed") != std::string::npos) continue;
+            char address[12];
+            std::snprintf(address, sizeof(address), "%08x", descriptor[0]);
+            Require(reason.find("matches no runtime mode") != std::string::npos && reason.find(address) != std::string::npos, "a mode refusal does not name its descriptor and reason: " + reason);
+            Require(named.insert(value->fault).second, "two descriptors refused for their mode share one detailed fault");
+        }
+        Require(named.size() == TextureService::MaxRejectionDetails, "the detail cap kept " + std::to_string(named.size()) + " mode refusals");
+        const auto refused = service.Totals();
+        Require(refused.refused == Refused && refused.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::NoMode)] == Refused, "mode refusals past the detail cap were not counted");
+        const auto accepted = service.Find(Abi::MakeKey(valid, Interface, 0u));
+        Require(accepted.has_value() && accepted->fault == 0u && accepted->slot != 0u, "the descriptor with a valid image type was not sampled");
+        memory->Remap();
+        service.Serve(ids, recorder);
+        Require(service.Totals().keptRefusals - refused.keptRefusals == Refused, "mode refusals were retried after a mapping change");
+        for (std::uint32_t index = 0; index < Refused; ++index) {
+            const std::span<const std::uint32_t, 8> descriptor(records.data() + index * 8u, 8u);
+            const auto value = service.Find(Abi::MakeKey(descriptor, Interface, 0u));
+            Require(value.has_value() && value->fault == faults[index], "a permanent mode refusal lost its fault after a mapping change");
+        }
+        recorder.Sync();
+    }
+    {
         constexpr std::uint32_t Format32Float = 22u;
         const auto floatDescriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format32Float);
         std::vector<std::uint32_t> samplerRecords(floatDescriptor.begin(), floatDescriptor.end());
@@ -3646,6 +3699,7 @@ void stateConsistencyTests(const Device& device) {
         service.Serve(upper, recorder);
         fixture.Dispatch(recorder, 0xe10u);
         Present(service, recorder);
+        service.Serve(whole, recorder);
         const auto key = fixture.Key(5u);
         const auto original = service.Find(key);
         Require(original.has_value() && original->slot != 0u, "the overlapping views did not make record 5 resident");

@@ -28,6 +28,7 @@ public:
     using InterfaceLookup = std::function<std::shared_ptr<const ShaderRecompiler::BindlessInterface>(std::uint64_t)>;
     explicit DriverBindlessResolver(const Context& context, InterfaceLookup lookup = {});
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override;
+    std::string DescribeModeRefusal(const DeviceImageKeys::Key& key) override;
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
     void ScanProducers(std::span<BindlessProducerQuery> queries) override;
@@ -35,6 +36,7 @@ public:
     bool RefreshGeneration(BindlessPrepared& prepared) override;
 
 private:
+    BindlessPrepared prepare(const DeviceImageKeys::Key& key, bool detail);
     Context context;
     InterfaceLookup lookup;
 };

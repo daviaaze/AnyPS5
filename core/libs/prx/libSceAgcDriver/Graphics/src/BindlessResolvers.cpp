@@ -125,6 +125,14 @@ DriverBindlessResolver::DriverBindlessResolver(const Context& context, Interface
 }
 
 BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key) {
+    return prepare(key, false);
+}
+
+std::string DriverBindlessResolver::DescribeModeRefusal(const DeviceImageKeys::Key& key) {
+    return prepare(key, true).refusal;
+}
+
+BindlessPrepared DriverBindlessResolver::prepare(const DeviceImageKeys::Key& key, bool detail) {
     using Materializer = ShaderRecompiler::ResourceMaterializer;
     const auto id = static_cast<std::uint64_t>(key[Abi::InterfaceWord]) | (static_cast<std::uint64_t>(key[Abi::InterfaceWord + 1u]) << 32u);
     const auto found = lookup(id);
@@ -136,10 +144,17 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
         ShaderRecompiler::SrtImageViewIdentity identity;
         ShaderMemory::NormalizeImageView(nullptr, context.limits.maxImageArrayLayers, descriptor.dwords, identity);
     }
-    const auto match = Materializer::TryRuntimeImageMode(found->image, descriptor, found->modes);
+    const auto match = Materializer::TryRuntimeImageMode(found->image, descriptor, found->modes, false, detail);
     if (!match.mode.has_value()) {
-        const auto reason = ShaderRecompiler::ImageTableAbi::PoisonReasonName(match.reason);
-        throw BindlessKeyRefusal("AGC graphics: the T# matches no runtime mode of its image interface (" + std::string(reason) + (match.detail.empty() ? std::string() : ": " + match.detail) + ")");
+        BindlessPrepared refused;
+        refused.key = key;
+        refused.modeRefusal = match.reason;
+        refused.permanent = true;
+        if (detail) {
+            const auto reason = ShaderRecompiler::ImageTableAbi::PoisonReasonName(match.reason);
+            refused.refusal = "AGC graphics: the T# matches no runtime mode of its image interface (" + std::string(reason) + (match.detail.empty() ? std::string() : ": " + match.detail) + ")";
+        }
+        return refused;
     }
     const auto& mode = found->modes.at(*match.mode);
     BindlessPrepared prepared;
@@ -260,7 +275,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
 }
 
 bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
-    if (prepared.settled.has_value() || !prepared.refusal.empty()) return prepared.refusal.empty();
+    if (prepared.Refused()) return false;
+    if (prepared.settled.has_value()) return true;
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
