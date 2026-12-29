@@ -195,6 +195,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     options.keepPresents = std::max<std::uint64_t>(1u, EnvironmentNumber("APS5_BINDLESS_KEEP_PRESENTS", options.keepPresents));
     options.wholeTableWalks = std::getenv("APS5_NO_BINDLESS_DIFF") != nullptr;
     options.wholeSurfaceChecks = std::getenv("APS5_NO_SERVED_RANGES") != nullptr;
+    options.tableProofsOnly = std::getenv("APS5_NO_SURFACE_PROOFS") != nullptr;
     if (std::getenv("APS5_NO_LAZY_REFUSALS") == nullptr) options.eagerRefusalRecords = EagerRefusalRecords;
     return options;
 }
@@ -684,14 +685,18 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         releaseResolution(partial, recorder, imageFresh, samplerFresh);
         throw;
     }
+    SurfaceProof* proof = nullptr;
     if (resolution.owner != nullptr) {
         auto& owner = owners.insert(stagedOwners.extract(resolution.owner.get())).position->second;
         if (owner.references++ == 0u) {
             owner.bytes = resolution.bytes;
             pinnedBytes += resolution.bytes;
         }
+        proof = &owner.proof;
+        weakenProof(proof, resolution.generation);
     }
     entry.mapped() = Entry{value, std::move(resolution), lastUsed, frame};
+    entry.mapped().proof = proof;
     entries.insert(std::move(entry));
     retiring.erase(key);
     ++surfaceEpoch;
@@ -772,6 +777,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty() && !modeRefusal && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
         auto& kept = found->second.resolution;
         if (fresh.generation < kept.generation) ++weakenedEpoch;
+        weakenProof(found->second.proof, fresh.generation);
         kept.generation = fresh.generation;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
@@ -859,18 +865,22 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
+    SurfaceProof* proof = nullptr;
     if (fresh.owner != nullptr) {
         auto& owner = owners.insert(stagedOwners.extract(fresh.owner.get())).position->second;
         if (owner.references++ == 0u) {
             owner.bytes = fresh.bytes;
             pinnedBytes += fresh.bytes;
         }
+        proof = &owner.proof;
+        weakenProof(proof, fresh.generation);
     }
     if (refusal.empty() && !modeRefusal) permanentRefusals.erase(key);
     const bool hadSurface = found->second.HasSurface();
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, retryProducer};
+    found->second.proof = proof;
     const bool wasRetiring = retiring.erase(key) != 0u;
     const auto& current = found->second;
     if (current.resolution.generation < old.generation) ++weakenedEpoch;
@@ -1145,21 +1155,35 @@ void TextureService::redecode(Tracked& tracked, Lock& lock) {
         changedPages[page] = true;
     }
     const auto recordBytes = registration.dwords * 4u;
+    const bool blockReads = registration.stride >= recordBytes && registration.stride % 4u == 0u && registration.stride != 0u;
+    std::vector<std::uint32_t> block;
     std::uint32_t nextRecord = 0;
     for (std::size_t page = 0; page < generations.size(); ++page) {
         if (!changedPages[page]) continue;
         const auto first = std::max(registration.base, tracked.firstPage + page * PageBytes);
         const auto last = std::min(end, tracked.firstPage + (page + 1u) * PageBytes);
         const auto firstRecord = static_cast<std::uint32_t>(first - registration.base < recordBytes ? 0u : (first - registration.base - recordBytes) / registration.stride + 1u);
-        for (auto record = std::max(nextRecord, firstRecord); record < registration.records; ++record) {
+        const auto start = std::max(nextRecord, firstRecord);
+        const auto stop = blockReads ? std::min<std::uint64_t>(registration.records, (last - registration.base + registration.stride - 1u) / registration.stride) : 0u;
+        bool read = false;
+        if (start < stop) {
+            block.resize(static_cast<std::size_t>(((stop - start - 1u) * registration.stride + recordBytes) / 4u));
+            read = memory->Read(registration.base + static_cast<std::uint64_t>(start) * registration.stride, block);
+        }
+        for (auto record = start; record < registration.records; ++record) {
             const auto address = registration.base + static_cast<std::uint64_t>(record) * registration.stride;
             if (address >= last) break;
             nextRecord = record + 1u;
             if (address + recordBytes <= first) continue;
+            const auto held = tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords;
             std::array<std::uint32_t, Abi::DescriptorWords> words{};
             ++recordsRead;
-            if (!memory->Read(address, std::span<std::uint32_t>(words).first(registration.dwords))) std::fill(words.begin(), words.end(), 0u);
-            if (std::equal(words.begin(), words.end(), tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords)) continue;
+            if (read) {
+                const auto current = block.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(record - start) * (registration.stride / 4u));
+                if (std::equal(current, current + registration.dwords, held)) continue;
+                std::copy_n(current, registration.dwords, words.begin());
+            } else if (!memory->Read(address, std::span<std::uint32_t>(words).first(registration.dwords))) std::fill(words.begin(), words.end(), 0u);
+            if (std::equal(words.begin(), words.end(), held)) continue;
             rewritten.emplace_back(record, words);
         }
     }
@@ -1376,6 +1400,34 @@ void TextureService::listSurfaces(Tracked& tracked) {
     ++totals.surfaceRebuilds;
 }
 
+void TextureService::weakenProof(SurfaceProof* proof, std::uint64_t generation) {
+    if (proof != nullptr && generation < proof->generation) proof->generation = 0u;
+}
+
+std::uint64_t TextureService::sharedProof(std::span<Entry* const> located, std::span<const std::size_t> surfaces, std::uint64_t released, std::uint64_t mapping) const {
+    auto oldest = std::numeric_limits<std::uint64_t>::max();
+    for (const auto index : surfaces) {
+        const auto* entry = located[index];
+        if (entry == nullptr || entry->proof == nullptr || entry->retryProducer) return 0u;
+        const auto& resolution = entry->resolution;
+        auto& proof = *entry->proof;
+        if (proof.generation == 0u || proof.mapping != mapping) return 0u;
+        if (resolution.address < proof.address || resolution.address + resolution.bytes > proof.address + proof.bytes) return 0u;
+        if (proof.released != released) {
+            if (!resolver->Current(resolution)) return 0u;
+            proof.released = released;
+        }
+        oldest = std::min(oldest, proof.generation);
+    }
+    return oldest;
+}
+
+void TextureService::markServe(ServeStage stage) {
+    const auto now = std::chrono::steady_clock::now();
+    serveStages[static_cast<std::size_t>(stage)] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - serveMark).count());
+    serveMark = now;
+}
+
 void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock& lock) {
     listSurfaces(tracked);
     const auto list = tracked.surfaceList;
@@ -1390,6 +1442,13 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         std::ranges::fill(tracked.proofs, 0u);
         tracked.proofEpochs = epochs;
     }
+    const bool sharing = released.has_value() && !options.tableProofsOnly;
+    for (std::size_t range = 0; sharing && range < ranges.size(); ++range) {
+        if (tracked.proofs[range] != 0u) continue;
+        tracked.proofs[range] = sharedProof(list->entries, list->SurfacesOf(range), *released, epochs.mapping);
+        if (tracked.proofs[range] != 0u) ++totals.adoptedRanges;
+    }
+    markServe(ServeStage::List);
     const auto steady = [&] { return tracked.surfaceList == list && liveSurfaceEpoch == liveEpoch; };
     auto locatedLiveEpoch = liveEpoch;
     auto locatedEntryEpoch = surfaceEpoch;
@@ -1417,37 +1476,58 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         if (!collected[index]) uncollected.emplace_back(begin, end);
     }
     relock();
+    markServe(ServeStage::Collect);
     std::vector<std::size_t> proved;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> provedRanges;
-    if (steady()) {
-        for (std::size_t index = 0; index < ranges.size(); ++index) {
-            if (tracked.proofs[index] == 0u || !collected[index]) continue;
-            proved.push_back(index);
-            provedRanges.push_back(ranges[index]);
+    const bool settled = steady();
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        if (!collected[index]) {
+            ++totals.openedUncollected;
+            continue;
         }
+        if (!settled || tracked.proofs[index] == 0u) {
+            ++totals.openedUnproved;
+            continue;
+        }
+        proved.push_back(index);
+        provedRanges.push_back(ranges[index]);
     }
     std::vector<std::uint8_t> holds(ranges.size());
     if (!proved.empty()) {
         const auto pending = std::make_unique<bool[]>(proved.size());
         resolver->ScanProducerRanges(provedRanges, std::span<bool>(pending.get(), proved.size()));
         for (std::size_t index = 0; index < proved.size(); ++index) {
+            if (pending[index]) {
+                ++totals.openedPending;
+                continue;
+            }
+            const auto range = proved[index];
             const auto [begin, end] = provedRanges[index];
-            holds[proved[index]] = !pending[index] && memory->Unchanged(begin, static_cast<std::size_t>(end - begin), tracked.proofs[proved[index]]);
+            holds[range] = memory->Unchanged(begin, static_cast<std::size_t>(end - begin), tracked.proofs[range]);
+            if (!holds[range] && sharing) {
+                const auto proof = sharedProof(located, list->SurfacesOf(range), *released, epochs.mapping);
+                holds[range] = proof > tracked.proofs[range] && memory->Unchanged(begin, static_cast<std::size_t>(end - begin), proof);
+                if (holds[range]) {
+                    tracked.proofs[range] = proof;
+                    ++totals.adoptedRanges;
+                }
+            }
+            if (!holds[range]) ++totals.openedWritten;
         }
     }
     std::vector<std::size_t> opened;
     for (std::size_t index = 0; index < ranges.size(); ++index) {
         if (!holds[index]) opened.push_back(index);
     }
+    markServe(ServeStage::Prove);
     totals.provedRanges += ranges.size() - opened.size();
     totals.checkedRanges += opened.size();
     if (opened.empty()) return;
-    const auto entriesOf = [&](std::size_t range) { return std::span(list->order).subspan(list->firsts[range], list->firsts[range + 1u] - list->firsts[range]); };
     if (!uncollected.empty()) {
         std::set<std::pair<std::uint64_t, std::uint64_t>> exact;
         for (const auto range : opened) {
             if (collected[range]) continue;
-            for (const auto index : entriesOf(range)) {
+            for (const auto index : list->SurfacesOf(range)) {
                 if (located[index] == nullptr || located[index]->resolution.bytes == 0u) continue;
                 const auto& resolution = located[index]->resolution;
                 exact.emplace(resolution.address, resolution.address + resolution.bytes);
@@ -1462,13 +1542,13 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     }
     std::vector<Entry*> scanned;
     for (const auto range : opened) {
-        for (const auto index : entriesOf(range)) scanned.push_back(located[index]);
+        for (const auto index : list->SurfacesOf(range)) scanned.push_back(located[index]);
     }
     scanProducers(scanned);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
     for (const auto range : opened) {
         bool clean = collected[range] != 0u && released.has_value() && steady();
-        for (const auto index : entriesOf(range)) {
+        for (const auto index : list->SurfacesOf(range)) {
             const auto* entry = located[index];
             if (entry == nullptr) {
                 clean = false;
@@ -1486,17 +1566,22 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
             }
             ++totals.servedChecked;
             const bool reached = !std::ranges::binary_search(uncollected, std::pair{resolution.address, resolution.address + resolution.bytes});
-            if (!entry->producerPending && reached && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
+            if (!entry->producerPending && reached && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) {
+                if (entry->proof != nullptr && collected[range] != 0u && released.has_value()) *entry->proof = {resolution.address, resolution.bytes, generation, epochs.mapping, *released};
+                continue;
+            }
             clean = false;
             stale.emplace_back(keys[index], entry->producerPending);
         }
         if (tracked.surfaceList == list) tracked.proofs[range] = clean ? generation : 0u;
     }
+    markServe(ServeStage::Check);
     for (const auto& [key, pending] : stale) {
         if (!entries.contains(key)) continue;
         ++totals.servedStale;
         replace(key, recorder, lock, nullptr, pendingNow(key, pending));
     }
+    markServe(ServeStage::Replace);
 }
 
 void TextureService::stageMisses(Lock& lock) {
@@ -1874,8 +1959,11 @@ void TextureService::checkMapping(Recorder& recorder) {
 void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
     Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
     const auto started = std::chrono::steady_clock::now();
+    serveStages.fill(0u);
+    serveMark = started;
     {
         Lock lock(mutex);
+        markServe(ServeStage::Lock);
         checkRefusalMapping(recorder);
         retireNow(recorder);
         const auto serial = recorder.OpenSerial();
@@ -1883,7 +1971,10 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         for (const auto id : served) {
             auto found = tables.find(id);
             Require(found != tables.end(), "the texture service was asked to serve a table it does not hold (unregistered or unmapped)");
-            found->second.lastUsed = serial;
+            auto& tracked = found->second;
+            tracked.lastUsed = serial;
+            if (std::exchange(tracked.servedFrame, frame) != frame) ++totals.servedTables;
+            if (const auto [memoryFrame, fresh] = servedMemories.try_emplace(tracked.registration.base, frame); fresh || std::exchange(memoryFrame->second, frame) != frame) ++totals.servedMemories;
         }
         serving.assign(served.begin(), served.end());
         serveSerial = serial;
@@ -1898,15 +1989,18 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                 if (tracked.state == TableState::Done) redecode(tracked, lock);
                 else prepareServedTable(tracked, lock);
             }
+            markServe(ServeStage::Decode);
             for (const auto id : served) {
                 auto& tracked = tables.at(id);
                 if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
                 if (tracked.state == TableState::Done && needsBinding(tracked)) reverify(tracked, recorder, lock);
+                markServe(ServeStage::Names);
                 revalidateServed(tracked, recorder, lock);
             }
             resolveMisses(recorder, lock);
             refreshPerUse(served, recorder, lock);
             retireNow(recorder);
+            markServe(ServeStage::Finish);
         } catch (...) {
             if (!lock.owns_lock()) lock.lock();
             serving.clear();
@@ -1920,7 +2014,9 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         ++totals.serves;
     }
     table.Publish(recorder);
+    markServe(ServeStage::Publish);
     std::lock_guard lock(mutex);
+    for (std::size_t stage = 0; stage < serveStages.size(); ++stage) totals.stageNanoseconds[stage] += serveStages[stage];
     totals.serveNanoseconds += Elapsed(started);
 }
 
@@ -2208,8 +2304,12 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.keptRecent, reported.keptRecent), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent) ? "set" : "unset", static_cast<unsigned long long>(options.keepPresents));
     char names[320];
     std::snprintf(names, sizeof(names), ", names: %llu whole tables, %llu changed records, %llu surface lists (%llu surfaces), %llu mode refusals not stored, served ranges: %llu proved, %llu checked", delta(now.boundTables, reported.boundTables), delta(now.boundRecords, reported.boundRecords), delta(now.surfaceRebuilds, reported.surfaceRebuilds), delta(now.surfacesListed, reported.surfacesListed), delta(now.unstoredRefusals, reported.unstoredRefusals), delta(now.provedRanges, reported.provedRanges), delta(now.checkedRanges, reported.checkedRanges));
+    const auto stage = [&](ServeStage index) { return Milliseconds(now.stageNanoseconds[static_cast<std::size_t>(index)] - reported.stageNanoseconds[static_cast<std::size_t>(index)]); };
+    char stages[480];
+    std::snprintf(stages, sizeof(stages), " (%llu adopted; opened: %llu uncollected, %llu unproved, %llu pending, %llu written), served %llu tables in %llu memories, serve ms: lock %.2f, decode %.2f, names %.2f, list %.2f, collect %.2f, prove %.2f, check %.2f, replace %.2f, finish %.2f, publish %.2f", delta(now.adoptedRanges, reported.adoptedRanges), delta(now.openedUncollected, reported.openedUncollected), delta(now.openedUnproved, reported.openedUnproved), delta(now.openedPending, reported.openedPending), delta(now.openedWritten, reported.openedWritten), delta(now.servedTables, reported.servedTables), delta(now.servedMemories, reported.servedMemories), stage(ServeStage::Lock), stage(ServeStage::Decode), stage(ServeStage::Names), stage(ServeStage::List), stage(ServeStage::Collect), stage(ServeStage::Prove), stage(ServeStage::Check), stage(ServeStage::Replace), stage(ServeStage::Finish), stage(ServeStage::Publish));
+    if (servedMemories.size() > options.maxIdleTables) servedMemories.clear();
     reported = now;
-    return std::string(text) + names;
+    return std::string(text) + names + stages;
 }
 
 }
