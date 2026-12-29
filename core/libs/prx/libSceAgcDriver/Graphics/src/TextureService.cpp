@@ -827,13 +827,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         }
     }
     if (refusal.empty() && !modeRefusal) permanentRefusals.erase(key);
+    const bool hadSurface = found->second.HasSurface();
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
-    const bool hadSurface = old.bytes != 0u && (old.owner != nullptr || found->second.retryProducer);
-    const bool hasSurface = fresh.bytes != 0u && (fresh.owner != nullptr || retryProducer);
-    if (hadSurface != hasSurface || (hasSurface && (old.address != fresh.address || old.bytes != fresh.bytes))) ++liveSurfaceEpoch;
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, retryProducer};
-    retiring.erase(key);
+    const bool wasRetiring = retiring.erase(key) != 0u;
+    const auto& current = found->second;
+    const bool hasSurface = current.HasSurface();
+    if (hadSurface != hasSurface || (hasSurface && (wasRetiring || old.address != current.resolution.address || old.bytes != current.resolution.bytes))) ++liveSurfaceEpoch;
     ++surfaceEpoch;
     if (found->second.resolution.owner != nullptr || retryProducer) liveKeys.insert(stagedLive.extract(stagedLive.begin()));
     else liveKeys.erase(key);
@@ -1155,17 +1156,15 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
     tracked.evictionEpoch = targetEpoch;
 }
 
-void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
+void TextureService::scanProducers(std::span<Entry* const> scanned) {
     std::vector<BindlessProducerQuery> queries;
     std::vector<Entry*> selected;
-    for (const auto& key : keys) {
-        const auto found = entries.find(key);
-        if (found == entries.end()) continue;
-        auto& entry = found->second;
-        const auto& resolution = entry.resolution;
+    for (auto* entry : scanned) {
+        if (entry == nullptr) continue;
+        const auto& resolution = entry->resolution;
         if (resolution.bytes == 0u) continue;
         queries.push_back({&resolution, resolution.address, resolution.address + resolution.bytes});
-        selected.push_back(&entry);
+        selected.push_back(entry);
     }
     if (queries.empty()) return;
     resolver->ScanProducers(queries);
@@ -1174,24 +1173,27 @@ void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
 
 bool TextureService::pendingNow(const DeviceImageKeys::Key& key, bool pending) {
     if (!pending) return false;
-    const std::array<DeviceImageKeys::Key, 1> rescanned{key};
-    scanProducers(rescanned);
     const auto found = entries.find(key);
-    return found != entries.end() && found->second.producerPending;
+    if (found == entries.end()) return false;
+    const std::array<Entry*, 1> rescanned{&found->second};
+    scanProducers(rescanned);
+    return found->second.producerPending;
 }
 
 void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock& lock) {
     if (tracked.surfaceEpoch != liveSurfaceEpoch) {
         tracked.surfaceKeys.clear();
+        tracked.surfaceEntries.clear();
         tracked.surfaces.clear();
         std::set<DeviceImageKeys::Key> seen;
         std::set<DeviceImageKeys::Key> images;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         const auto addSurface = [&](const DeviceImageKeys::Key& key) {
             const auto found = entries.find(key);
-            if (found == entries.end() || (found->second.resolution.owner == nullptr && !found->second.retryProducer) || found->second.resolution.bytes == 0u) return;
+            if (found == entries.end() || !found->second.HasSurface()) return;
             if (!seen.insert(key).second) return;
             tracked.surfaceKeys.push_back(key);
+            tracked.surfaceEntries.push_back(&found->second);
             ranges.emplace_back(found->second.resolution.address, found->second.resolution.address + found->second.resolution.bytes);
         };
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
@@ -1214,22 +1216,38 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
             else tracked.surfaces.push_back(range);
         }
         tracked.surfaceEpoch = liveSurfaceEpoch;
+        ++totals.surfaceRebuilds;
     }
     if (tracked.surfaceKeys.empty()) return;
     const auto surfaces = tracked.surfaces;
     const auto keys = tracked.surfaceKeys;
+    auto located = tracked.surfaceEntries;
+    auto locatedLiveEpoch = liveSurfaceEpoch;
+    auto locatedEntryEpoch = surfaceEpoch;
+    bool lookedUp = false;
+    const auto relock = [&] {
+        lock.lock();
+        if (locatedLiveEpoch == liveSurfaceEpoch && (!lookedUp || locatedEntryEpoch == surfaceEpoch)) return;
+        for (std::size_t index = 0; index < keys.size(); ++index) {
+            const auto found = entries.find(keys[index]);
+            located[index] = found == entries.end() ? nullptr : &found->second;
+        }
+        locatedLiveEpoch = liveSurfaceEpoch;
+        locatedEntryEpoch = surfaceEpoch;
+        lookedUp = true;
+        ++totals.surfaceLookups;
+    };
     std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
     lock.unlock();
     for (const auto& [begin, end] : surfaces) {
         if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
     }
-    lock.lock();
+    relock();
     if (!uncollected.empty()) {
         std::set<std::pair<std::uint64_t, std::uint64_t>> exact;
-        for (const auto& key : keys) {
-            const auto found = entries.find(key);
-            if (found == entries.end()) continue;
-            const auto& resolution = found->second.resolution;
+        for (const auto* entry : located) {
+            if (entry == nullptr) continue;
+            const auto& resolution = entry->resolution;
             const auto begin = resolution.address;
             const auto end = begin + resolution.bytes;
             if (begin == end) continue;
@@ -1241,14 +1259,14 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         for (const auto& [begin, end] : exact) {
             if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
         }
-        lock.lock();
+        relock();
     }
-    scanProducers(keys);
+    scanProducers(located);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
-    for (const auto& key : keys) {
-        const auto found = entries.find(key);
-        if (found == entries.end()) continue;
-        const auto& entry = found->second;
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        if (located[index] == nullptr) continue;
+        const auto& key = keys[index];
+        const auto& entry = *located[index];
         const auto& resolution = entry.resolution;
         if (entry.retryProducer) {
             if (!entry.producerPending) stale.emplace_back(key, false);
@@ -1779,11 +1797,14 @@ void TextureService::Revalidate(Recorder& recorder) {
     lock.lock();
     totals.revalidateCollectNanoseconds += collectNanoseconds;
     const auto checkStarted = std::chrono::steady_clock::now();
-    const std::vector<DeviceImageKeys::Key> keys(liveKeys.begin(), liveKeys.end());
-    scanProducers(keys);
+    std::vector<Entry*> scanned;
+    scanned.reserve(liveKeys.size());
+    for (const auto& key : liveKeys) scanned.push_back(&entries.at(key));
+    scanProducers(scanned);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
-    for (const auto& key : keys) {
-        const auto& entry = entries.at(key);
+    std::size_t index = 0;
+    for (const auto& key : liveKeys) {
+        const auto& entry = *scanned[index++];
         if (entry.retryProducer) {
             if (!entry.producerPending) stale.emplace_back(key, false);
             continue;
@@ -1895,7 +1916,7 @@ void TextureService::hostBytes(Counts& counts) const {
     counts.tableHostBytes = 0;
     std::set<const BindlessUse*> accountedUses;
     for (const auto& [id, tracked] : tables) {
-        counts.tableHostBytes += sizeof(tracked) + vectorBytes(tracked.words) + vectorBytes(tracked.pageGenerations) + vectorBytes(tracked.pending) + vectorBytes(tracked.surfaceKeys);
+        counts.tableHostBytes += sizeof(tracked) + vectorBytes(tracked.words) + vectorBytes(tracked.pageGenerations) + vectorBytes(tracked.pending) + vectorBytes(tracked.surfaceKeys) + vectorBytes(tracked.surfaceEntries);
         counts.tableHostBytes += vectorBytes(tracked.surfaces) + vectorBytes(tracked.perUse);
         const auto& uses = tracked.registration.uses;
         if (accountedUses.insert(uses.data()).second) counts.tableHostBytes += uses.size() * sizeof(BindlessUse);

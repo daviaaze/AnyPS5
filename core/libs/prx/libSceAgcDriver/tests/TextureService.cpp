@@ -653,8 +653,9 @@ public:
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
         if (key[2] == PermanentMode) throw AgcDriver::Graphics::BindlessKeyRefusal("AGC graphics: the test resolver refuses this T# for any mapping");
         BindlessPrepared prepared;
-        prepared.address = Surface(image);
-        prepared.bytes = TextureService::PageBytes;
+        const auto place = placed.find(image);
+        prepared.address = place == placed.end() ? Surface(image) : place->second.first;
+        prepared.bytes = place == placed.end() ? TextureService::PageBytes : place->second.second;
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         prepared.state = std::make_shared<std::uint32_t>(image);
@@ -732,6 +733,7 @@ public:
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
+    std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> placed;
     std::set<std::uint32_t> dcc;
     std::optional<std::uint64_t> producer;
     std::set<std::uint64_t> producers;
@@ -2118,6 +2120,278 @@ void perUseGainTests(const Device& device) {
     recorder.Sync();
     Require(afterServe.dccRefreshed - beforeServe.dccRefreshed >= 1u, "an entry that became per-use when it was re-proved with the same view was not refreshed per use");
     std::cout << "per-use gain: an entry re-proved as per-use with the same view is refreshed at the next serve\n";
+}
+
+void surfaceRangeTests(const Device& device) {
+    struct Served {
+        std::uint64_t rebuilds = 0;
+        std::uint64_t checked = 0;
+        std::uint64_t stale = 0;
+        bool operator==(const Served&) const = default;
+    };
+    const auto expect = [](TextureService& service, Recorder& recorder, std::span<const std::uint64_t> tables, const Served& wanted, const std::string& what) {
+        const auto before = service.Totals();
+        service.Serve(tables, recorder);
+        const auto after = service.Totals();
+        const Served served{after.surfaceRebuilds - before.surfaceRebuilds, after.servedChecked - before.servedChecked, after.servedStale - before.servedStale};
+        Require(served == wanted, what + ": " + std::to_string(served.rebuilds) + " range rebuilds, " + std::to_string(served.checked) + " checked and " + std::to_string(served.stale) + " stale, expected " + std::to_string(wanted.rebuilds) + ", " + std::to_string(wanted.checked) + " and " + std::to_string(wanted.stale));
+    };
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto& memory = *fixture.memory;
+        auto& resolver = *fixture.resolver;
+        fixture.records[1].image = 10u;
+        fixture.write(1u, false);
+        const auto surface = resolver.Surface(0u);
+        const auto grownPage = resolver.Surface(1u);
+        const auto movedSurface = resolver.Surface(20u);
+        const auto key = fixture.Key(0u);
+        const auto slot = [&] {
+            const auto value = service.Find(key);
+            Require(value.has_value() && value->fault == 0u && value->slot != 0u, "the replaced entry did not resolve");
+            return value->slot;
+        };
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        expect(service, recorder, served, {1u, 2u, 0u}, "first serve");
+        expect(service, recorder, served, {0u, 2u, 0u}, "unchanged serve");
+
+        const auto original = slot();
+        resolver.reused.insert(0u);
+        memory.Touch(surface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image in place");
+        const auto replaced = slot();
+        Require(replaced != original, "the rewritten image kept its slot");
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after an image was replaced in place");
+        memory.Touch(resolver.Surface(10u), TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve after the neighbour was rewritten");
+
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.Registration(0u, 1u))};
+        expect(service, recorder, both, {1u, 3u, 0u}, "first serve of a second table with the same image");
+        resolver.reused.erase(0u);
+        memory.Touch(surface, TextureService::PageBytes);
+        expect(service, recorder, both, {0u, 3u, 1u}, "serve of two tables that share the replaced image");
+        Require(slot() != replaced, "the image both tables share kept its slot");
+        expect(service, recorder, both, {0u, 3u, 0u}, "serve after the shared image was replaced");
+
+        resolver.producer = surface;
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that refuses an image for its producer");
+        Require(service.Find(key).value().fault != 0u, "a pending producer left the image visible");
+        expect(service, recorder, served, {0u, 1u, 0u}, "serve while the producer is pending");
+        resolver.producer.reset();
+        expect(service, recorder, served, {0u, 1u, 1u}, "serve after the producer finished");
+        const auto produced = slot();
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after the produced image was installed");
+
+        const auto collects = [&](std::uint64_t address, bool alone, const std::string& what) {
+            memory.watchedSurface = address;
+            memory.hookOnRetry = alone;
+            memory.onCollect = [] {};
+            expect(service, recorder, served, {1u, 2u, 0u}, what);
+            Require(!memory.onCollect, what + " did not collect the image's new range");
+            memory.watchedSurface = 0u;
+            memory.hookOnRetry = false;
+        };
+        resolver.reused.insert(0u);
+        resolver.placed[0u] = {surface, 2u * TextureService::PageBytes};
+        memory.Touch(surface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image with a larger one");
+        Require(slot() != produced, "the larger image kept the old slot");
+        collects(grownPage, false, "serve after an image grew");
+        memory.Touch(grownPage, TextureService::PageBytes);
+        resolver.reused.erase(0u);
+        resolver.placed[0u] = {movedSurface, 2u * TextureService::PageBytes};
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image with one at another address");
+        collects(movedSurface, false, "serve after an image moved");
+        memory.Touch(surface, 2u * TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after the image's former range was written");
+        resolver.reused.insert(0u);
+        resolver.placed[0u] = {movedSurface, TextureService::PageBytes};
+        memory.Touch(movedSurface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image with a smaller one");
+        collects(movedSurface, true, "serve after an image shrank");
+
+        memory.Unmap(movedSurface, TextureService::PageBytes);
+        memory.Touch(movedSurface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that refuses an unmapped image");
+        Require(service.Find(key).value().fault != 0u, "an unmapped image stayed visible");
+        expect(service, recorder, served, {1u, 1u, 0u}, "serve after an image left the checked set");
+        memory.Remap();
+        expect(service, recorder, served, {1u, 2u, 0u}, "serve that removes a refused entry and adds it again");
+        static_cast<void>(slot());
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after the entry was added again");
+
+        const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(2u, 1u))};
+        expect(service, recorder, other, {1u, 1u, 0u}, "first serve of a table with a new image");
+        expect(service, recorder, served, {1u, 2u, 0u}, "serve after an entry was added");
+        expect(service, recorder, served, {0u, 2u, 0u}, "second serve after an entry was added");
+        memory.Unmap(resolver.Surface(fixture.records[2].image), TextureService::PageBytes);
+        service.Revalidate(recorder);
+        Require(!service.Find(fixture.Key(2u)).has_value(), "present kept an entry whose surface was unmapped");
+        expect(service, recorder, served, {1u, 2u, 0u}, "serve after an entry was only removed");
+        expect(service, recorder, served, {0u, 2u, 0u}, "second serve after an entry was only removed");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device, 64u, 128u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 60u))};
+        expect(service, recorder, first, {1u, 60u, 0u}, "first serve before an eviction");
+        fixture.resolver->reused.insert(0u);
+        fixture.memory->Touch(fixture.resolver->Surface(0u), TextureService::PageBytes);
+        expect(service, recorder, first, {0u, 60u, 1u}, "serve that replaces an image before an eviction");
+        expect(service, recorder, first, {0u, 60u, 0u}, "serve before an eviction");
+        Advance(recorder);
+        const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(100u, 30u))};
+        expect(service, recorder, second, {1u, 30u, 0u}, "serve that evicts another table's entries");
+        Require(service.Totals().evicted != 0u, "the second table did not evict the first one's entries");
+        Advance(recorder);
+        expect(service, recorder, first, {1u, 60u, 0u}, "serve after an eviction");
+        expect(service, recorder, first, {0u, 60u, 0u}, "second serve after an eviction");
+        recorder.Sync();
+    }
+    std::cout << "surface ranges: kept when an image is replaced in place or waits for its producer, rebuilt when a range grows, shrinks or moves and when an entry is refused, added, removed or evicted\n";
+}
+
+void servedEntryTests(const Device& device) {
+    struct Served {
+        std::uint64_t rebuilds = 0;
+        std::uint64_t lookups = 0;
+        std::uint64_t checked = 0;
+        std::uint64_t stale = 0;
+        bool operator==(const Served&) const = default;
+    };
+    for (const bool retry : {false, true}) {
+        const std::string pass = retry ? " in the individual collection" : " in the merged collection";
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto& memory = *fixture.memory;
+        auto& resolver = *fixture.resolver;
+        const auto surface = resolver.Surface(0u);
+        const auto droppedSurface = resolver.Surface(1u);
+        const auto key = fixture.Key(0u);
+        const auto droppedKey = fixture.Key(1u);
+        const std::array<std::uint64_t, 1> table{service.Register(fixture.Registration(0u, 3u))};
+        const std::array<std::uint64_t, 1> shared{service.Register(fixture.Registration(0u, 2u))};
+        const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(8u, 4u))};
+        const std::array<std::uint64_t, 2> both{table[0], shared[0]};
+        const auto expect = [&](std::span<const std::uint64_t> tables, const Served& wanted, const std::string& what) {
+            const auto before = service.Totals();
+            service.Serve(tables, recorder);
+            const auto after = service.Totals();
+            const Served served{after.surfaceRebuilds - before.surfaceRebuilds, after.surfaceLookups - before.surfaceLookups, after.servedChecked - before.servedChecked, after.servedStale - before.servedStale};
+            const auto text = [](const Served& counts) { return std::to_string(counts.rebuilds) + " rebuilds, " + std::to_string(counts.lookups) + " lookups, " + std::to_string(counts.checked) + " checked and " + std::to_string(counts.stale) + " stale"; };
+            Require(resolver.ownerlessUnprepared == 0u, what + pass + " asked for the producers of an entry that left the key table");
+            Require(served == wanted, what + pass + ": " + text(served) + ", expected " + text(wanted));
+            Require(!memory.onCollect && !resolver.onCommit, what + pass + " did not reach the injected change");
+        };
+        const auto whileCollecting = [&](std::function<void()> change) {
+            memory.watchedSurface = surface;
+            memory.hookOnRetry = retry;
+            memory.onCollect = [&memory, change = std::move(change)] {
+                memory.watchedSurface = 0u;
+                memory.hookOnRetry = false;
+                change();
+            };
+        };
+        const auto drop = [&] {
+            memory.Unmap(droppedSurface, TextureService::PageBytes);
+            service.Revalidate(recorder);
+            Require(!service.Find(droppedKey).has_value(), "present kept an entry whose surface was unmapped");
+        };
+        const auto resolved = [&](const DeviceImageKeys::Key& wanted) {
+            const auto value = service.Find(wanted);
+            return value.has_value() && value->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, value->slot);
+        };
+
+        expect(both, {2u, 0u, 5u, 0u}, "first serve of two tables that share entries");
+        expect(both, {0u, 0u, 5u, 0u}, "unchanged serve");
+        whileCollecting([] {});
+        expect(table, {0u, 0u, 3u, 0u}, "serve with nothing changed");
+
+        const auto original = service.Find(key).value().slot;
+        resolver.reused.insert(0u);
+        whileCollecting([&] {
+            memory.Touch(surface, TextureService::PageBytes);
+            service.Revalidate(recorder);
+        });
+        expect(both, {0u, 0u, 5u, 0u}, "serve while a shared image was replaced in place");
+        Require(resolved(key) && service.Find(key).value().slot != original, "the image replaced in place kept its slot");
+        memory.Touch(surface, TextureService::PageBytes);
+        resolver.reused.erase(0u);
+        expect(both, {0u, 0u, 5u, 1u}, "serve that replaces a shared image in place");
+
+        whileCollecting(drop);
+        expect(table, {0u, 1u, 2u, 0u}, "serve while an entry was removed");
+        memory.Remap();
+        expect(both, {2u, 0u, 5u, 0u}, "serve after the removed entry came back");
+        Require(resolved(droppedKey), "the removed entry did not resolve again");
+
+        whileCollecting([&] {
+            drop();
+            service.Serve(other, recorder);
+            memory.Remap();
+            service.Serve(shared, recorder);
+        });
+        expect(table, {2u, 1u, 9u, 0u}, "serve while an entry was removed and added again");
+        Require(resolved(droppedKey), "the entry added again" + pass + " did not resolve");
+        expect(both, {1u, 0u, 5u, 0u}, "serve after an entry was removed and added again");
+
+        resolver.producer = surface;
+        expect(table, {0u, 0u, 3u, 1u}, "serve that refuses an image for its producer");
+        Require(service.Find(key).value().fault != 0u, "a pending producer left the image visible");
+        whileCollecting([&] {
+            drop();
+            resolver.producer.reset();
+        });
+        expect(table, {0u, 1u, 1u, 1u}, "serve while an entry was removed and a producer finished");
+        Require(resolved(key), "the image whose producer finished stayed refused");
+        memory.Remap();
+        expect(both, {2u, 0u, 5u, 0u}, "serve after the producer finished");
+
+        memory.Touch(surface, 2u * TextureService::PageBytes);
+        resolver.onCommit = drop;
+        expect(table, {0u, 0u, 3u, 1u}, "serve that loses a stale entry while another is replaced");
+        memory.Remap();
+        expect(both, {2u, 0u, 5u, 0u}, "serve after a stale entry was lost");
+
+        if (!retry) {
+            whileCollecting([&] {
+                drop();
+                service.Serve(shared, recorder);
+                Require(service.Find(droppedKey).value().fault != 0u, "the dropped key was not reinserted as a fault");
+                memory.watchedSurface = surface;
+                memory.hookOnRetry = true;
+                memory.onCollect = [&] {
+                    memory.watchedSurface = 0u;
+                    memory.hookOnRetry = false;
+                    memory.Remap();
+                    service.Serve({}, recorder);
+                    Require(!service.Find(droppedKey).has_value(), "the exact retry kept the unmapped fault");
+                };
+            });
+            expect(table, {1u, 2u, 3u, 0u}, "serve that loses a fault discovered after the merged collection");
+            expect(both, {2u, 0u, 5u, 0u}, "serve after the fault is removed");
+            Require(resolved(droppedKey), "the key removed during the exact retry did not resolve again");
+        }
+        recorder.Sync();
+    }
+    std::cout << "served entries: kept while no entry is added or removed, looked up again when one is removed or added during a collection\n";
 }
 
 void descriptorReuseTests(const Device& device) {
@@ -4117,6 +4391,8 @@ int main(int argc, char** argv) {
         fullKeyTableTests(*device);
         retryTests(*device);
         perUseTests(*device);
+        surfaceRangeTests(*device);
+        servedEntryTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
