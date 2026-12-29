@@ -276,6 +276,10 @@ private:
         std::uint64_t mapping = 0;
         bool operator==(const ProofEpochs& other) const = default;
     };
+    struct PresentCollection {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> collected;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> failed;
+    };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -346,6 +350,7 @@ private:
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
     void scanProducers(std::span<Entry* const> scanned);
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
+    PresentCollection collectForPresent(std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     void noteLive(const DeviceImageKeys::Key& key);
     bool refusedMode(const DeviceImageKeys::Key& key) const;
     void dropModeRefusals(std::vector<BindlessPrepared>& prepared);
@@ -444,6 +449,7 @@ private:
     Counts reported;
     std::uint64_t reportedOldPath = 0;
     std::unordered_map<DeviceImageKeys::Key, BindlessPrepared, KeyHash> early;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyCollected;
     std::uint64_t earlyMapping = 0;
     bool stopping = false;
     bool takingMisses = false;

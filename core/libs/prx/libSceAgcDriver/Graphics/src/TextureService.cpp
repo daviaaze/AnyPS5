@@ -1948,6 +1948,27 @@ std::uint64_t TextureService::PresentSerial(Recorder& recorder) {
     return recorder.Submissions();
 }
 
+TextureService::PresentCollection TextureService::collectForPresent(std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    std::ranges::sort(ranges);
+    const auto repeated = std::ranges::unique(ranges);
+    ranges.erase(repeated.begin(), repeated.end());
+    PresentCollection result;
+    const auto collect = [&](std::uint64_t begin, std::uint64_t end) { return memory->CollectForPresent(begin, static_cast<std::size_t>(end - begin)); };
+    for (std::size_t first = 0; first < ranges.size();) {
+        const auto begin = ranges[first].first;
+        auto end = ranges[first].second;
+        auto next = first + 1u;
+        for (; next < ranges.size() && ranges[next].first <= end; ++next) end = std::max(end, ranges[next].second);
+        if (collect(begin, end)) {
+            result.collected.emplace_back(begin, end);
+        } else {
+            for (const auto& range : std::span(ranges).subspan(first, next - first)) (collect(range.first, range.second) ? result.collected : result.failed).push_back(range);
+        }
+        first = next;
+    }
+    return result;
+}
+
 void TextureService::PrepareRevalidation() {
     const auto started = std::chrono::steady_clock::now();
     struct Candidate {
@@ -1961,6 +1982,7 @@ void TextureService::PrepareRevalidation() {
     {
         Lock lock(mutex);
         early.clear();
+        earlyCollected.clear();
         candidates.reserve(liveKeys.size());
         for (const auto& key : liveKeys) {
             const auto& entry = entries.at(key);
@@ -1968,6 +1990,10 @@ void TextureService::PrepareRevalidation() {
             candidates.push_back({key, entry.resolution.address, entry.resolution.bytes, entry.resolution.generation});
         }
     }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    ranges.reserve(candidates.size());
+    for (const auto& candidate : candidates) ranges.emplace_back(candidate.address, candidate.address + candidate.bytes);
+    auto collected = collectForPresent(std::move(ranges)).collected;
     std::erase_if(candidates, [&](const Candidate& candidate) { return memory->Unchanged(candidate.address, static_cast<std::size_t>(candidate.bytes), candidate.generation); });
     std::vector<BindlessPrepared> prepared;
     prepared.reserve(candidates.size());
@@ -1981,6 +2007,7 @@ void TextureService::PrepareRevalidation() {
         const auto key = item.key;
         early.insert_or_assign(key, std::move(item));
     }
+    earlyCollected = std::move(collected);
     earlyMapping = mapping;
     totals.earlyPrepared += early.size();
     totals.earlyNanoseconds += Elapsed(started);
@@ -1990,34 +2017,23 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     Lock lock(mutex);
     auto prepared = std::exchange(early, {});
-    if (!prepared.empty() && memory->MappingSerial() != earlyMapping) {
+    auto collected = std::exchange(earlyCollected, {});
+    if (memory->MappingSerial() != earlyMapping) {
         totals.earlyDropped += prepared.size();
         prepared.clear();
+        collected.clear();
     }
     checkMapping(recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& key : liveKeys) {
-        const auto& entry = entries.at(key);
-        if (entry.resolution.bytes != 0) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
-    }
-    std::sort(ranges.begin(), ranges.end());
-    ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
-    for (const auto& range : ranges) {
-        if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
-        else merged.push_back(range);
+        const auto& resolution = entries.at(key).resolution;
+        const auto end = resolution.address + resolution.bytes;
+        const auto after = std::ranges::upper_bound(collected, resolution.address, {}, &std::pair<std::uint64_t, std::uint64_t>::first);
+        if (resolution.bytes != 0u && (after == collected.begin() || std::prev(after)->second < end)) ranges.emplace_back(resolution.address, end);
     }
     lock.unlock();
     const auto collectStarted = std::chrono::steady_clock::now();
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
-    for (const auto& [begin, end] : merged) {
-        if (memory->CollectForPresent(begin, static_cast<std::size_t>(end - begin))) continue;
-        const auto first = std::lower_bound(ranges.begin(), ranges.end(), std::pair{begin, std::uint64_t{0}});
-        for (auto range = first; range != ranges.end() && range->first < end; ++range) {
-            if (!memory->CollectForPresent(range->first, static_cast<std::size_t>(range->second - range->first)))
-                uncollected.push_back(*range);
-        }
-    }
+    const auto uncollected = collectForPresent(std::move(ranges)).failed;
     const auto collectNanoseconds = Elapsed(collectStarted);
     lock.lock();
     totals.revalidateCollectNanoseconds += collectNanoseconds;

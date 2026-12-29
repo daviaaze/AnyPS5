@@ -572,6 +572,7 @@ public:
     std::uint64_t delayedSurface = 0u;
     bool rejectedServedCollection = false;
     bool CollectForPresent(std::uint64_t address, std::size_t bytes) override {
+        ++presentCollections;
         if (rejectedPresentSpan != 0u && bytes > rejectedPresentSpan) {
             ++rejectedPresentCollections;
             return false;
@@ -580,6 +581,7 @@ public:
         if (failedPresentSurface != 0u && address <= failedPresentSurface && failedPresentSurface - address < bytes) return false;
         return Collect(address, bytes) != 0u;
     }
+    std::size_t presentCollections = 0u;
     std::uint64_t failedPresentSurface = 0u;
     std::size_t rejectedPresentSpan = 0u;
     std::size_t rejectedPresentCollections = 0u;
@@ -1036,6 +1038,86 @@ void unstoredRefusalTests(const Device& device) {
     std::cout << "refused modes: stored when a shader reads them, prepared once\n";
 }
 
+void presentCollectionTests(const Device& device) {
+    struct Pass {
+        std::size_t early = 0;
+        std::size_t held = 0;
+        std::uint64_t prepared = 0;
+        std::uint64_t preparedHeld = 0;
+        std::uint64_t stale = 0;
+        bool operator==(const Pass&) const = default;
+    };
+    constexpr std::array<std::uint32_t, 7> Pictures{0u, 1u, 2u, 3u, 10u, 11u, 20u};
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto& memory = *fixture.memory;
+    auto& resolver = *fixture.resolver;
+    for (std::uint32_t record = 0; record < Pictures.size(); ++record) {
+        fixture.records[record] = {Pictures[record], 7u, record, true};
+        fixture.write(record, false);
+    }
+    const std::array<std::uint64_t, 1> table{service.Register(fixture.Registration(0u, static_cast<std::uint32_t>(Pictures.size())))};
+    service.Serve(table, recorder);
+    const auto present = [&](const Pass& wanted, const std::string& what, const std::function<void()>& between = [] {}, bool ahead = true) {
+        const auto stale = service.Totals().stale;
+        const auto collections = memory.presentCollections;
+        const auto prepares = resolver.prepares.load();
+        if (ahead) {
+            gpu.unlock();
+            service.PrepareRevalidation();
+            gpu.lock();
+        }
+        Pass pass{.early = memory.presentCollections - collections, .prepared = resolver.prepares.load() - prepares};
+        between();
+        const auto collectionsBefore = memory.presentCollections;
+        const auto preparesBefore = resolver.prepares.load();
+        service.Revalidate(recorder);
+        pass.held = memory.presentCollections - collectionsBefore;
+        pass.preparedHeld = resolver.prepares.load() - preparesBefore;
+        pass.stale = service.Totals().stale - stale;
+        const auto text = [](const Pass& counts) { return std::to_string(counts.early) + "+" + std::to_string(counts.held) + " collections and " + std::to_string(counts.prepared) + "+" + std::to_string(counts.preparedHeld) + " preparations before+under the GPU lock, " + std::to_string(counts.stale) + " stale"; };
+        Require(pass == wanted, what + ": " + text(pass) + ", expected " + text(wanted));
+    };
+    const auto writeLate = [&](std::uint32_t image) { memory.delayedSurface = resolver.Surface(image); };
+    present({3u, 0u, 0u, 0u, 0u}, "present with nothing written");
+    writeLate(20u);
+    present({3u, 0u, 1u, 0u, 1u}, "present after a write that only a collection finds");
+    writeLate(1u);
+    present({7u, 0u, 1u, 0u, 1u}, "present after a write that only an individual collection finds");
+    present({3u, 0u, 0u, 0u, 0u}, "present after the written surfaces were replaced");
+
+    present({3u, 0u, 0u, 0u, 0u}, "present with a write after the early collection", [&] { writeLate(20u); });
+    Require(memory.delayedSurface != 0u, "a write after the early collection was collected under the GPU lock");
+    present({3u, 0u, 1u, 0u, 1u}, "present after the one that missed the write");
+    present({3u, 0u, 0u, 0u, 0u}, "present with a write that a serve finds first", [&] {
+        const auto stale = service.Totals().servedStale;
+        writeLate(20u);
+        service.Serve(table, recorder);
+        Require(service.Totals().servedStale == stale + 1u, "the serve before present did not replace the written surface");
+    });
+
+    present({3u, 1u, 0u, 0u, 0u}, "present with an image installed after the early collection", [&] {
+        fixture.records[0u] = {30u, 7u, 60u, true};
+        fixture.write(0u, true);
+        service.Serve(table, recorder);
+        Require(service.Find(fixture.Key(0u)).has_value(), "the image of the rewritten record was not installed");
+    });
+    present({4u, 0u, 0u, 0u, 0u}, "present after the new image was installed");
+    present({4u, 4u, 0u, 0u, 0u}, "present with a mapping change after the early collection", [&] { memory.Remap(); });
+    memory.failedPresentSurface = resolver.Surface(20u);
+    present({5u, 2u, 0u, 1u, 1u}, "present with a surface that could not be collected");
+    memory.failedPresentSurface = 0u;
+    present({4u, 0u, 0u, 0u, 0u}, "present after every surface could be collected again");
+    present({0u, 4u, 0u, 0u, 0u}, "present without an early collection", [] {}, false);
+    recorder.Sync();
+    std::cout << "present collection: before the GPU lock, only new, failed or remapped surfaces under it\n";
+}
+
 void servedRangeTests(const Device& device) {
     struct Served {
         std::uint64_t proved = 0;
@@ -1163,6 +1245,7 @@ struct WalkMode {
     bool wholeTables = false;
     bool wholeSurfaces = false;
     bool lazyRefusals = false;
+    bool ahead = false;
 };
 
 struct Walk {
@@ -1245,6 +1328,11 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
         if (!served.empty()) service.Serve(served, recorder);
         if (pick(4u) == 0u) {
             Advance(recorder);
+            if (mode.ahead) {
+                gpu.unlock();
+                service.PrepareRevalidation();
+                gpu.lock();
+            }
             service.Revalidate(recorder);
         }
         const auto counts = service.Totals();
@@ -1283,7 +1371,7 @@ void randomWalkTests(const Device& device) {
         auto wanted = randomWalk(device, {true, true, lazy});
         Require(std::ranges::all_of(wanted.steps.back().counts, [](std::uint64_t count) { return count != 0u; }), "the random walk left a transition out");
         compare(randomWalk(device, {false, true, lazy}), wanted, refusals);
-        auto ranged = randomWalk(device, {false, false, lazy});
+        auto ranged = randomWalk(device, {false, false, lazy, true});
         const auto checked = ranged.steps.back().counts[ServedChecked];
         const auto every = wanted.steps.back().counts[ServedChecked];
         Require(wanted.proved == 0u && ranged.proved != 0u && checked < every, "the random walk proved no range");
@@ -4792,6 +4880,7 @@ int main(int argc, char** argv) {
             tableNameTests(software);
             unstoredRefusalTests(software);
             servedRangeTests(software);
+            presentCollectionTests(software);
             randomWalkTests(software);
             return 0;
         }
