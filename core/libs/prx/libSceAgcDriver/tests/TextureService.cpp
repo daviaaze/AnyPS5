@@ -3425,6 +3425,7 @@ void rejectionCapTests(const Device& device) {
     Require(first.has_value() && first->fault == 1u && service.Rejection(first->fault).value_or("").find("refuses this T#") != std::string::npos, "the first refused key did not retain its detail string");
     const auto overflow = service.Find(fixture.Key(RefusedCount - 1u));
     Require(overflow.has_value() && overflow->fault == TextureService::MaxRejectionDetails + 1u, "an overflow refused key did not point at the suppressed-details slot");
+    Require(totals.entries == RefusedCount && totals.liveEntries == 0u, "refused keys without a surface are still walked at every present (" + std::to_string(totals.liveEntries) + " of " + std::to_string(totals.entries) + ")");
     Require(service.Rejection(overflow->fault).value_or("").find("suppressed") != std::string::npos, "the overflow rejection entry did not report suppressed details");
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 1> served{id};

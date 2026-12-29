@@ -167,6 +167,7 @@ public:
         std::uint64_t presentWaitNanoseconds = 0;
         std::uint64_t queued = 0;
         std::uint64_t entries = 0;
+        std::uint64_t liveEntries = 0;
         std::uint64_t imageSlots = 0;
         std::uint64_t samplerSlots = 0;
         std::uint64_t pinnedBytes = 0;
@@ -341,6 +342,7 @@ private:
     std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> tableSamplerKeys;
+    std::set<DeviceImageKeys::Key> liveKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
