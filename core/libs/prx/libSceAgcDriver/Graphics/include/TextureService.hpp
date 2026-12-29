@@ -133,6 +133,8 @@ public:
         std::uint64_t idleSubmits = 64u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
+        bool wholeTableWalks = false;
+        bool lazyModeRefusals = false;
     };
 
     struct Counts {
@@ -153,6 +155,10 @@ public:
         std::uint64_t pagesChanged = 0;
         std::uint64_t recordsRead = 0;
         std::uint64_t recordsChanged = 0;
+        std::uint64_t boundTables = 0;
+        std::uint64_t boundRecords = 0;
+        std::uint64_t unstoredRefusals = 0;
+        std::uint64_t surfacesListed = 0;
         std::uint64_t revalidated = 0;
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
@@ -227,8 +233,26 @@ public:
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
 
 private:
+    friend struct TextureServiceTestAccess;
+
     enum class TableState { Queued, Reading, Prepared, Done };
-    struct Entry;
+    struct Entry {
+        DeviceImageValue value;
+        BindlessResolution resolution;
+        std::uint64_t lastUsed = 0;
+        std::uint64_t createdFrame = 0;
+        bool retryProducer = false;
+        bool producerPending = false;
+        std::uint64_t listed = 0;
+        bool Live() const { return resolution.owner != nullptr || retryProducer; }
+        bool HasSurface() const { return Live() && resolution.bytes != 0u; }
+    };
+    using KeyedEntry = std::pair<const DeviceImageKeys::Key, Entry>;
+    struct NamedEntry {
+        std::uint64_t position = 0;
+        KeyedEntry* entry = nullptr;
+        bool operator==(const NamedEntry& other) const { return position == other.position && entry == other.entry; }
+    };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -248,6 +272,13 @@ private:
         std::vector<DeviceImageKeys::Key> surfaceKeys;
         std::vector<Entry*> surfaceEntries;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaces;
+        std::size_t projectedSurfaces = 0;
+        std::uint64_t namedSurfaceEpoch = ~std::uint64_t{0};
+        std::vector<std::uint32_t> rewritten;
+        std::vector<NamedEntry> named;
+        std::uint64_t bindTicket = 0;
+        bool bound = false;
+        bool tableSampled = false;
         std::uint64_t registeredAt = 0;
         std::uint64_t primerNanoseconds = 0;
         bool unmapped = false;
@@ -262,15 +293,6 @@ private:
         std::uint64_t firstPage;
         BindlessTableRegistration registration;
         bool onDemand = false;
-    };
-    struct Entry {
-        DeviceImageValue value;
-        BindlessResolution resolution;
-        std::uint64_t lastUsed = 0;
-        std::uint64_t createdFrame = 0;
-        bool retryProducer = false;
-        bool producerPending = false;
-        bool HasSurface() const { return (resolution.owner != nullptr || retryProducer) && resolution.bytes != 0u; }
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -301,6 +323,12 @@ private:
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
     void scanProducers(std::span<Entry* const> scanned);
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
+    void noteLive(const DeviceImageKeys::Key& key);
+    bool refusedMode(const DeviceImageKeys::Key& key) const;
+    void dropModeRefusals(std::vector<BindlessPrepared>& prepared);
+    bool namesCurrent(const Tracked& table) const;
+    bool needsBinding(const Tracked& table) const;
+    void listSurfaces(Tracked& table);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t refuseMode(const BindlessPrepared& prepared);
@@ -355,6 +383,7 @@ private:
     std::set<DeviceImageKeys::Key> tableSamplerKeys;
     std::set<DeviceImageKeys::Key> liveKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
+    std::vector<std::uint64_t> refusedModes;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
@@ -369,6 +398,8 @@ private:
     std::uint64_t refusalMappingSerial = 0;
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t liveSurfaceEpoch = 0;
+    std::uint64_t namedSurfaceEpoch = 0;
+    std::uint64_t listPass = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
     std::uint64_t fallbackBytes = 0;

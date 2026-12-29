@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -48,6 +49,31 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver::Graphics {
+
+struct TextureServiceTestAccess {
+    static void Retire(TextureService& service, DeviceImageKeys::Key key, Recorder& recorder) {
+        std::lock_guard lock(service.mutex);
+        service.retiring.insert(key);
+        service.retireNow(recorder);
+    }
+
+    static void MarkPending(TextureService& service, const DeviceImageKeys::Key& key) {
+        std::lock_guard lock(service.mutex);
+        service.missPendingKeys.insert(key);
+    }
+
+    static void CommitMiss(TextureService& service, const DeviceImageKeys::Key& key, Recorder& recorder) {
+        auto prepared = service.prepare(key);
+        TextureService::Lock lock(service.mutex);
+        service.missPendingKeys.insert(key);
+        service.missBatches.emplace_back().push_back(std::move(prepared));
+        service.commitMisses(recorder, lock, false);
+    }
+};
+
+}
 
 namespace {
 
@@ -78,6 +104,7 @@ constexpr std::uint32_t Remapped = 128u;
 constexpr std::uint64_t InterfaceId = 0x0123456789abcdefull;
 constexpr std::uint32_t RefusedMode = 0x1ffu;
 constexpr std::uint32_t PermanentMode = 0x1feu;
+constexpr std::uint32_t MismatchedMode = 0x1fdu;
 constexpr VkBufferUsageFlags AddressUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 struct Push {
@@ -652,6 +679,12 @@ public:
         Require(image < DistinctImages, "the test T# names no test image");
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
         if (key[2] == PermanentMode) throw AgcDriver::Graphics::BindlessKeyRefusal("AGC graphics: the test resolver refuses this T# for any mapping");
+        if (key[2] == MismatchedMode) {
+            BindlessPrepared refused;
+            refused.modeRefusal = ShaderRecompiler::ImageTableAbi::PoisonReason::InvalidFormat;
+            refused.permanent = true;
+            return refused;
+        }
         BindlessPrepared prepared;
         const auto place = placed.find(image);
         prepared.address = place == placed.end() ? Surface(image) : place->second.first;
@@ -819,7 +852,7 @@ struct Fixture {
             const auto record = (id * 7u) & mask;
             const auto& item = records[record];
             const auto image = resolver->reused.contains(item.image) ? (item.image + Remapped) % DistinctImages : item.image;
-            const auto want = !served(record) || !item.present || item.mode == RefusedMode || item.mode == PermanentMode ? 0u : Images::Texel(image, record & 63u, (record >> 6u) & 63u) + (item.mode & 0xffu);
+            const auto want = !served(record) || !item.present || item.mode == RefusedMode || item.mode == PermanentMode || item.mode == MismatchedMode ? 0u : Images::Texel(image, record & 63u, (record >> 6u) & 63u) + (item.mode & 0xffu);
             if (words[id] == want) continue;
             if (mismatches < 4u) std::cerr << what << ": record " << record << " read " << words[id] << ", expected " << want << '\n';
             ++mismatches;
@@ -858,6 +891,246 @@ void Present(TextureService& service, Recorder& recorder) {
     const auto serial = service.PresentSerial(recorder);
     if (serial != 0) recorder.Sync();
     service.AfterPresentWait(recorder, 0u);
+}
+
+void tableNameTests(const Device& device) {
+    using Access = AgcDriver::Graphics::TextureServiceTestAccess;
+    struct Walks {
+        std::uint64_t tables = 0;
+        std::uint64_t records = 0;
+        std::uint64_t lists = 0;
+        std::uint64_t checked = 0;
+        bool operator==(const Walks&) const = default;
+    };
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> table{service.Register(fixture.Registration(0u, 64u))};
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(64u, 64u))};
+    const auto serve = [&](std::span<const std::uint64_t> served, const Walks& wanted, const std::string& what) {
+        const auto before = service.Totals();
+        service.Serve(served, recorder);
+        const auto after = service.Totals();
+        const Walks walks{after.boundTables - before.boundTables, after.boundRecords - before.boundRecords, after.surfaceRebuilds - before.surfaceRebuilds, after.servedChecked - before.servedChecked};
+        const auto text = [](const Walks& counts) { return std::to_string(counts.tables) + " whole tables and " + std::to_string(counts.records) + " records read, " + std::to_string(counts.lists) + " surface lists, " + std::to_string(counts.checked) + " surfaces checked"; };
+        Require(walks == wanted, what + ": " + text(walks) + ", expected " + text(wanted));
+    };
+    const auto rewrite = [&](std::uint32_t record, const Record& value) {
+        fixture.records[record] = value;
+        fixture.write(record, true);
+    };
+    serve(table, {1u, 0u, 1u, 64u}, "first serve");
+    serve(table, {0u, 0u, 0u, 64u}, "unchanged serve");
+    serve(other, {1u, 0u, 1u, 64u}, "first serve of another table");
+    serve(table, {0u, 0u, 0u, 64u}, "serve after another table installed live entries");
+
+    rewrite(5u, {5u, 7u, 1000u, true});
+    serve(table, {0u, 1u, 1u, 64u}, "serve after one record was rewritten");
+    Require(service.Find(fixture.Key(5u)).has_value(), "the key of the rewritten record was not installed");
+    fixture.memory->Touch(fixture.resolver->Surface(5u), 4u);
+    const auto stale = service.Totals().servedStale;
+    service.Serve(table, recorder);
+    Require(service.Totals().servedStale == stale + 1u, "the surface of the rewritten record was not checked");
+    rewrite(6u, {6u, RefusedMode, 1001u, true});
+    serve(table, {0u, 1u, 1u, 63u}, "serve after a record was rewritten to a refused T#");
+    rewrite(6u, {6u, 7u, 1002u, true});
+    serve(table, {0u, 1u, 1u, 64u}, "serve after a refused record was rewritten to a usable T#");
+    rewrite(7u, Record(fixture.records[8u]));
+    serve(table, {0u, 1u, 1u, 63u}, "serve after a record was rewritten to the T# of its neighbour");
+    rewrite(8u, {8u, 7u, 1003u, true});
+    serve(table, {0u, 1u, 1u, 64u}, "serve after the neighbour was rewritten");
+    rewrite(10u, {10u, 7u, 1004u, true});
+    rewrite(11u, {11u, 7u, 1005u, true});
+    serve(table, {0u, 2u, 1u, 64u}, "serve after two records were rewritten");
+    fixture.write(12u, true);
+    serve(table, {0u, 0u, 0u, 64u}, "serve after a record was rewritten with the same T#");
+
+    fixture.resolver->dcc.insert(9u);
+    rewrite(9u, {9u, 7u, 1006u, true});
+    const auto awaited = fixture.Key(9u);
+    Access::MarkPending(service, awaited);
+    serve(table, {0u, 1u, 1u, 63u}, "serve while a rewritten record waits for its miss");
+    Require(!service.Find(awaited).has_value(), "a table installed a key whose miss is still being prepared");
+    Access::CommitMiss(service, awaited, recorder);
+    Require(service.Find(awaited).has_value(), "the missed key was not installed");
+    const auto refreshed = service.Totals().refreshed;
+    serve(table, {1u, 0u, 1u, 64u}, "serve after the missed key was installed");
+    Require(service.Totals().refreshed == refreshed + 1u, "a per-use texture that a miss installed was not refreshed for the table that names it");
+
+    const auto retired = fixture.Key(0u);
+    Access::Retire(service, retired, recorder);
+    Require(!service.Find(retired).has_value(), "the retired entry stayed available");
+    serve(table, {1u, 0u, 1u, 64u}, "serve after an entry was retired");
+    Require(service.Find(retired).has_value(), "the retired key was not installed again");
+    serve(other, {1u, 0u, 1u, 64u}, "serve of the other table after an entry was retired");
+
+    struct ResolverFailure : std::logic_error { using std::logic_error::logic_error; };
+    rewrite(13u, {13u, 7u, 1007u, true});
+    fixture.resolver->onCommit = [] { throw ResolverFailure("the resolver interrupted the table walk"); };
+    bool interrupted = false;
+    try {
+        service.Serve(table, recorder);
+    } catch (const ResolverFailure&) {
+        interrupted = true;
+    }
+    Require(interrupted && !service.Find(fixture.Key(13u)).has_value(), "the injected failure did not interrupt the table walk");
+    serve(table, {1u, 0u, 1u, 64u}, "serve after an interrupted walk");
+    Require(service.Find(fixture.Key(13u)).has_value(), "the interrupted walk lost the key of the rewritten record");
+    recorder.Sync();
+    std::cout << "table names: only rewritten records are read again, whole tables after a retirement, an awaited miss or an interrupted walk\n";
+}
+
+void unstoredRefusalTests(const Device& device) {
+    using Access = AgcDriver::Graphics::TextureServiceTestAccess;
+    for (const bool lazy : {false, true}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        options.lazyModeRefusals = lazy;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        fixture.mask = 63u;
+        fixture.records[3u].mode = MismatchedMode;
+        fixture.write(3u, false);
+        const auto refused = fixture.Key(3u);
+        const std::array<std::uint64_t, 1> table{service.Register(fixture.Registration(0u, 64u))};
+        service.Serve(table, recorder);
+        Require(service.Find(refused).has_value() == !lazy, lazy ? "a T# without a mode was stored before a shader read it" : "a T# without a mode was not stored");
+        const auto prepares = fixture.resolver->prepares.load();
+        Access::Retire(service, fixture.Key(0u), recorder);
+        service.Serve(table, recorder);
+        Require(fixture.resolver->prepares.load() == prepares + 1u, "a T# without a mode was prepared again");
+        fixture.Dispatch(recorder, 0xa10u);
+        recorder.Sync();
+        service.Serve(table, recorder);
+        const auto value = service.Find(refused);
+        Require(value.has_value() && value->fault != 0u && value->slot == 0u, "a T# without a mode that a shader read is not reported as refused");
+        fixture.records[3u].mode = 7u;
+        fixture.write(3u, true);
+        service.Serve(table, recorder);
+        const auto usable = service.Find(fixture.Key(3u));
+        Require(usable.has_value() && usable->fault == 0u, "a record without a mode that was rewritten to a usable T# was not installed");
+        recorder.Sync();
+    }
+    std::cout << "refused modes: stored when a shader reads them, prepared once\n";
+}
+
+struct WalkStep {
+    std::array<std::uint64_t, 9> counts{};
+    std::vector<std::uint8_t> entries;
+    bool operator==(const WalkStep&) const = default;
+};
+
+std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, bool lazyModeRefusals) {
+    using Access = AgcDriver::Graphics::TextureServiceTestAccess;
+    constexpr std::uint32_t Span = 160u;
+    constexpr std::uint32_t SurfaceCount = 48u;
+    constexpr std::uint32_t Steps = 1500u;
+    constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 4> Ranges{{{0u, 64u}, {32u, 64u}, {96u, 64u}, {5u, 1u}}};
+    constexpr std::array<std::uint32_t, 8> Modes{7u, 7u, 7u, 7u, 9u, RefusedMode, PermanentMode, MismatchedMode};
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = 32u * TextureService::PageBytes;
+    options.idleSubmits = 2u;
+    options.wholeTableWalks = wholeTableWalks;
+    options.lazyModeRefusals = lazyModeRefusals;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    fixture.resolver->dcc = {3u, 11u, 30u};
+    std::mt19937 random(0x51ab1eu);
+    const auto pick = [&](std::uint32_t limit) { return static_cast<std::uint32_t>(random() % limit); };
+    const auto drawn = [&] { return Record{pick(SurfaceCount), Modes[pick(static_cast<std::uint32_t>(Modes.size()))], pick(3u), true}; };
+    const auto keyOf = [](const Record& record, std::uint32_t use) { return Abi::MakeKey(Descriptor(record.image, record.mode, record.salt), InterfaceId + use, 0u); };
+    for (std::uint32_t record = 0; record < Span; ++record) {
+        fixture.records[record] = drawn();
+        fixture.write(record, false);
+    }
+    std::vector<std::uint64_t> tables;
+    for (const auto& [first, count] : Ranges) tables.push_back(service.Register(BindlessTableRegistration{fixture.Address(first), count, 32u, {BindlessUse{InterfaceId, 0u, {}}, BindlessUse{InterfaceId + 1u, 0u, {}}}}));
+    std::vector<DeviceImageKeys::Key> awaited;
+    std::vector<WalkStep> steps;
+    for (std::uint32_t step = 0; step < Steps; ++step) {
+        const auto action = pick(10u);
+        const auto use = pick(2u);
+        const auto image = pick(SurfaceCount);
+        const auto key = action == 5u ? keyOf(fixture.records[pick(Span)], use) : keyOf(drawn(), use);
+        if (action < 4u) {
+            for (auto count = pick(6u) + 1u; count != 0u; --count) {
+                const auto record = pick(Span);
+                fixture.records[record] = drawn();
+                fixture.write(record, true);
+            }
+        } else if (action == 4u) {
+            fixture.memory->Touch(fixture.resolver->Surface(image), 4u);
+        } else if (action == 5u) {
+            if (service.Find(key).has_value()) Access::Retire(service, key, recorder);
+        } else if (action == 6u) {
+            if (!service.Find(key).has_value()) {
+                Access::MarkPending(service, key);
+                awaited.push_back(key);
+            }
+        } else if (action == 7u) {
+            for (const auto& missed : std::exchange(awaited, {})) Access::CommitMiss(service, missed, recorder);
+        } else if (action == 8u) {
+            fixture.resolver->producers.clear();
+            if (use == 0u) fixture.resolver->producers.insert(fixture.resolver->Surface(image));
+            ++fixture.resolver->producerSerial;
+        } else if (use == 0u) {
+            fixture.memory->Unmap(fixture.resolver->Surface(image), TextureService::PageBytes);
+        } else {
+            fixture.memory->Remap();
+        }
+        std::vector<std::uint64_t> served;
+        for (const auto id : tables) {
+            if (pick(2u) == 0u) served.push_back(id);
+        }
+        if (!served.empty()) service.Serve(served, recorder);
+        if (pick(4u) == 0u) {
+            Advance(recorder);
+            service.Revalidate(recorder);
+        }
+        const auto counts = service.Totals();
+        WalkStep state{{counts.created, counts.refused, counts.servedChecked, counts.servedStale, counts.refreshed, counts.revalidated, counts.stale, counts.evicted, counts.retired}, {}};
+        for (std::uint32_t record = 0; record < Span; ++record) {
+            for (std::uint32_t named = 0; named < 2u; ++named) {
+                const auto value = service.Find(keyOf(fixture.records[record], named));
+                state.entries.push_back(static_cast<std::uint8_t>(!value.has_value() ? 0u : value->fault != 0u ? 1u : 2u));
+            }
+        }
+        steps.push_back(std::move(state));
+    }
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    return steps;
+}
+
+void randomWalkTests(const Device& device) {
+    constexpr std::array<const char*, 9> Names{"created", "refused", "served-checked", "served-stale", "refreshed", "revalidated", "stale", "evicted", "retired"};
+    for (const bool lazy : {false, true}) {
+        const auto wanted = randomWalk(device, true, lazy);
+        const auto walked = randomWalk(device, false, lazy);
+        for (std::size_t step = 0; step < wanted.size(); ++step) {
+            if (walked[step] == wanted[step]) continue;
+            std::string what = "random step " + std::to_string(step) + (lazy ? " without stored refusals" : "") + " differs from the walk of whole tables:";
+            for (std::size_t index = 0; index < Names.size(); ++index) what += std::string(" ") + Names[index] + " " + std::to_string(walked[step].counts[index]) + "/" + std::to_string(wanted[step].counts[index]);
+            for (std::size_t index = 0; index < wanted[step].entries.size(); ++index) {
+                if (walked[step].entries[index] != wanted[step].entries[index]) what += ", record " + std::to_string(index / 2u) + " use " + std::to_string(index % 2u) + " " + std::to_string(walked[step].entries[index]) + "/" + std::to_string(wanted[step].entries[index]);
+            }
+            throw std::runtime_error(what);
+        }
+        const auto& last = wanted.back().counts;
+        Require(std::ranges::all_of(last, [](std::uint64_t count) { return count != 0u; }), "the random walk left a transition out");
+    }
+    std::cout << "random tables: reading only rewritten records matches the walk of whole tables\n";
 }
 
 void serviceTests(const Device& device) {
@@ -2228,7 +2501,7 @@ void surfaceRangeTests(const Device& device) {
 
         const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(2u, 1u))};
         expect(service, recorder, other, {1u, 1u, 0u}, "first serve of a table with a new image");
-        expect(service, recorder, served, {1u, 2u, 0u}, "serve after an entry was added");
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after an entry was added");
         expect(service, recorder, served, {0u, 2u, 0u}, "second serve after an entry was added");
         memory.Unmap(resolver.Surface(fixture.records[2].image), TextureService::PageBytes);
         service.Revalidate(recorder);
@@ -4352,6 +4625,13 @@ int main(int argc, char** argv) {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
         if (mode == "--flag-off") return flagTests(false);
         if (mode == "--flag-on") return flagTests(true);
+        if (mode == "--table-names") {
+            const Device software(SoftwareLookup::InstanceProc);
+            tableNameTests(software);
+            unstoredRefusalTests(software);
+            randomWalkTests(software);
+            return 0;
+        }
         if (mode == "--full-key-table") {
             fullKeyTableTests(Device(SoftwareLookup::InstanceProc));
             Require(SoftwareLookup::StaleSlots() == 0u, "a dispatch read a live record whose slot was empty or held a destroyed view");
