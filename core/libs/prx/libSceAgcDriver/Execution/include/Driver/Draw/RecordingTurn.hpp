@@ -33,7 +33,7 @@ public:
     void Begin();
     void End();
     void Leave();
-    void Await();
+    bool Await();
     Counts Totals() const;
 
 private:

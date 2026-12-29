@@ -66,6 +66,17 @@ std::chrono::steady_clock::time_point commitClock(bool timed) {
     return std::chrono::steady_clock::now();
 }
 
+class WaitTrace {
+public:
+    WaitTrace() : thread(PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr), start(thread != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    void Add(const char* reason) const {
+        if (thread != nullptr) thread->Add("DrawPipeline.Wait", reason, start, std::chrono::steady_clock::now());
+    }
+private:
+    TraceThread* thread;
+    std::chrono::steady_clock::time_point start;
+};
+
 ProfileCounter heldReadRanges;
 ProfileCounter heldReadQueries;
 ProfileCounter heldReadHits;
@@ -593,7 +604,9 @@ void DrawPipeline::enqueue(Item item) {
     DrawRun::Seal(DrawRunSeal::Enqueue);
     if (DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) {
         if (DrawFinisher::Overlap()) DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Commit, true);
+        const WaitTrace wait;
         DrawFinisher::Get().Drain();
+        wait.Add("finisher");
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     struct ReclaimStorage {};
@@ -614,6 +627,7 @@ void DrawPipeline::enqueue(Item item) {
     }
     if (Depth() != 0 && items.size() >= Depth()) {
         if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline full while the enqueuing thread holds the GPU lock");
+        const WaitTrace wait;
         const auto start = std::chrono::steady_clock::now();
         while (items.size() >= Depth()) {
             ++producersWaiting;
@@ -621,6 +635,7 @@ void DrawPipeline::enqueue(Item item) {
             idle.wait(lock);
         }
         fullWaitNs += elapsedNs(start);
+        wait.Add("room");
         rethrowFailure();
     }
     depthSum += items.size();
@@ -777,7 +792,10 @@ void DrawPipeline::run() {
         bool failed = false;
         bool shutdown = false;
         try {
-            if (commit != nullptr && this == &Queue0()) SideTurn().Await();
+            if (commit != nullptr && this == &Queue0()) {
+                const WaitTrace wait;
+                if (SideTurn().Await()) wait.Add("recording_turn");
+            }
             if (commit != nullptr) (*commit)();
             if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {

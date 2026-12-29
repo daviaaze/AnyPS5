@@ -35,14 +35,13 @@ void Until(TReady&& ready, const std::string& what) {
 
 void FreeTurn() {
     RecordingTurn turn(Patient);
-    turn.Await();
+    check(!turn.Await(), "the committer waited for a turn nobody took");
     Job(turn);
     Job(turn);
     const auto counts = turn.Totals();
     check(counts.turns == 1 && counts.jobs == 2 && counts.waits == 0, "two jobs in a row took " + std::to_string(counts.turns) + " turns");
     turn.Leave();
-    turn.Await();
-    check(turn.Totals().waits == 0, "the committer waited for a turn that was given back");
+    check(!turn.Await() && turn.Totals().waits == 0, "the committer waited for a turn that was given back");
 }
 
 void HeldTurn(bool byCommitter) {
@@ -122,15 +121,14 @@ void SingleJobTurn() {
     turn.Begin();
     std::atomic<bool> passed{false};
     std::thread committer([&] {
-        turn.Await();
-        passed = true;
+        passed = turn.Await();
     });
     std::this_thread::sleep_for(30ms);
     const bool early = passed.load();
     turn.End();
     committer.join();
     const auto counts = turn.Totals();
-    check(!early, "the committer passed a job that was still recording");
+    check(!early && passed.load(), "the committer passed a job that was still recording or did not report its wait");
     check(counts.waits == 1 && counts.full == 2 && counts.turns == 2 && counts.expired == 0, "two jobs with room for one: the committer waited " + std::to_string(counts.waits) + " times, " + std::to_string(counts.full) + " full");
 }
 

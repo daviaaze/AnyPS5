@@ -76,8 +76,8 @@ void RecordingTurn::Leave() {
     if (holder.load(std::memory_order_relaxed) == turn) release();
 }
 
-void RecordingTurn::Await() {
-    if (holder.load(std::memory_order_acquire) == 0) return;
+bool RecordingTurn::Await() {
+    if (holder.load(std::memory_order_acquire) == 0) return false;
     const auto start = Clock::now();
     {
         std::lock_guard lock(mutex);
@@ -94,7 +94,7 @@ void RecordingTurn::Await() {
         ++counts.waits;
         counts.waitedNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
         changed.notify_all();
-        return;
+        return true;
     }
 }
 
