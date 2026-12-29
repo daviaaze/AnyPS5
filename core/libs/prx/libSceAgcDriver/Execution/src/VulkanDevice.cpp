@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/GpuClock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
@@ -914,6 +915,7 @@ std::uint64_t ScratchPoolTotalBytes() {
 }
 
 struct VulkanDevice::State {
+    GpuClockHold gpuClock;
     bool compileOnly = false;
     CompileOnly::Warm warm = CompileOnly::Warm::None;
     bool probeCompiles = false;
@@ -1917,6 +1919,7 @@ VulkanDevice::VulkanDevice(CompileOnly options) : VulkanDevice(nullptr, true, op
 VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
     state->warm = options.warm;
+    const auto clockMode = ParseGpuClockMode(std::getenv("APS5_GPU_CLOCK"));
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));
     state->library = SDL_LoadObject(VulkanLoaderName);
@@ -3240,6 +3243,18 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     deviceInfo.pNext = &bdaFeatures;
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
+    if (!compileOnly && clockMode == GpuClockMode::Peak) {
+#if defined(__linux__)
+        VkPhysicalDeviceDrmPropertiesEXT drm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+        if (hasExtension(VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) {
+            VkPhysicalDeviceProperties2 drmProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drm};
+            state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &drmProperties);
+        }
+        state->gpuClock.HoldPeak(drm.hasRender == VK_TRUE, drm.renderMajor, drm.renderMinor);
+#else
+        state->gpuClock.HoldPeak(false, 0, 0);
+#endif
+    }
     if (state->bindlessImages) {
         Graphics::Context heapContext{};
         heapContext.device = state->device;
@@ -4104,6 +4119,7 @@ void VulkanDevice::PrepareForReplacement() {
     state->computeFirstUses.keys.clear();
     state->computeFirstUses.full = false;
     state->computeReplayJoins.clear();
+    state->gpuClock.Reset();
 }
 
 void VulkanDevice::DropGraphicsPipelines() {
