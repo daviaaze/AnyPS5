@@ -149,10 +149,17 @@ private:
         bool recent = true;
     };
 
+    struct CheckedRun {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t backing = 0;
+    };
+
     static bool read(void* context, std::uint64_t address, std::uint32_t* value);
     bool readWord(std::uint64_t address, std::uint32_t* value, bool suppliedRangeSpilled);
     static bool readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count);
     static bool accessible(void* context, std::uint64_t address, std::uint64_t bytes);
+    static bool accessibleRun(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool pending(void* context, std::uint64_t address, std::uint64_t bytes);
     static ShaderRecompiler::SrtWriteStamp stampWrites(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp);
@@ -163,6 +170,7 @@ private:
     bool invalidateChangedRawPages();
     Page& page(std::uint64_t base);
     void preparePage(Page& page, std::uint64_t base);
+    bool settlePages(std::uint64_t base, std::size_t bytes);
     [[nodiscard]] std::size_t pageAtOrAfter(std::uint64_t base) const;
     Page& addPage(std::size_t position, std::uint64_t base);
     [[nodiscard]] bool overlapsInitial(std::uint64_t begin, std::uint64_t end) const;
@@ -175,6 +183,7 @@ private:
     // the caller keeps them alive for as long as the capture is used.
     std::vector<std::pair<std::uint64_t, std::span<const std::byte>>> initial;
     std::vector<std::pair<std::uint64_t, Page*>> pages;
+    std::vector<CheckedRun> checkedRuns;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> keptRanges;
     std::uint64_t lastBase = ~std::uint64_t{0};
     Page* lastPage = nullptr;

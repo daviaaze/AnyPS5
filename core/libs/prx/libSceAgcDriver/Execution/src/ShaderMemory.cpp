@@ -716,6 +716,7 @@ std::vector<std::unique_ptr<TPage>>& pagePool() {
 }
 
 constexpr std::size_t PagePoolLimit = 64;
+constexpr std::size_t SharedPagePoolLimit = 4096;
 
 bool sharedPagePools() {
     static const bool enabled = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
@@ -752,7 +753,7 @@ ShaderMemory::~ShaderMemory() {
         auto& shared = sharedPagePool<Page>();
         std::lock_guard lock(shared.mutex);
         for (const auto& [base, page] : pages) {
-            if (shared.pages.size() < 1024) shared.pages.emplace_back(page);
+            if (shared.pages.size() < SharedPagePoolLimit) shared.pages.emplace_back(page);
             else delete page;
         }
         return;
@@ -818,7 +819,7 @@ ShaderMemory::Page& ShaderMemory::addPage(std::size_t position, std::uint64_t ba
     }
     std::unique_ptr<Page> owned;
     if (pool.empty()) {
-        owned = std::make_unique<Page>();
+        owned = std::make_unique_for_overwrite<Page>();
     } else {
         owned = std::move(pool.back());
         pool.pop_back();
@@ -851,35 +852,39 @@ ShaderMemory::Page& ShaderMemory::page(std::uint64_t base) {
     return page;
 }
 
+bool ShaderMemory::settlePages(std::uint64_t base, std::size_t bytes) {
+    if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels)) {
+        auto* const probe = CaptureProbe::active;
+        const bool first = probe != nullptr && probe->first == CaptureSync::None;
+        const auto before = first ? CaptureProbe::Clock::now() : CaptureProbe::Clock::time_point{};
+        if (GuestMemory::RecordQueuedWrites(base, bytes)) {
+            queuedWritesRecorded = true;
+            if (first) {
+                probe->first = CaptureSync::LabelPublish;
+                probe->firstPoint = before;
+            }
+        }
+    }
+    if (WordwisePages() && pendingSpan != nullptr && TimedPendingCheck(pendingSpan, base, bytes, {}, spanQuery ? CaptureSync::None : CaptureSync::PendingPage) != PendingWrite::None) return false;
+    const CapturePhaseTimer phase(CapturePhase::BulkPageRead);
+    const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    CaptureProbe::Mark(CaptureSync::PendingPage);
+    GuestMemory::GuardRead(base, bytes);
+    GuestMemory::FlushGpuWrites(base, bytes);
+    if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
+    return true;
+}
+
 void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
     // A page is either mapped whole or read word by word where the guest mapped less than a page,
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
-    if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
-        if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels)) {
-            auto* const probe = CaptureProbe::active;
-            const bool first = probe != nullptr && probe->first == CaptureSync::None;
-            const auto before = first ? CaptureProbe::Clock::now() : CaptureProbe::Clock::time_point{};
-            if (GuestMemory::RecordQueuedWrites(base, PageBytes)) {
-                queuedWritesRecorded = true;
-                if (first) {
-                    probe->first = CaptureSync::LabelPublish;
-                    probe->firstPoint = before;
-                }
-            }
-        }
-        if (WordwisePages() && pendingSpan != nullptr && TimedPendingCheck(pendingSpan, base, PageBytes, {}, spanQuery ? CaptureSync::None : CaptureSync::PendingPage) != PendingWrite::None) {
-            page.wordwise = true;
-            ++CaptureTotals().pagesWordwise;
-            return;
-        }
-        const CapturePhaseTimer phase(CapturePhase::BulkPageRead);
-        const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        CaptureProbe::Mark(CaptureSync::PendingPage);
-        GuestMemory::GuardRead(base, PageBytes);
-        GuestMemory::FlushGpuWrites(base, PageBytes);
-        if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) return;
+    if (settlePages(base, PageBytes)) {
         page.lazy = true;
+        return;
     }
+    page.wordwise = true;
+    ++CaptureTotals().pagesWordwise;
 }
 
 bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* value) {
@@ -1050,6 +1055,11 @@ bool ShaderMemory::pagesCurrent() {
         preparePage(*existing, pageBase);
         current = false;
     }
+    std::erase_if(checkedRuns, [&](const CheckedRun& run) {
+        if (PageBacking(run.address, run.bytes) == run.backing) return false;
+        current = false;
+        return true;
+    });
     return current;
 }
 
@@ -1256,6 +1266,22 @@ bool ShaderMemory::accessible(void* context, std::uint64_t address, std::uint64_
         if (!page.wordwise && !page.lazy && !page.valid.All() && !GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(pageEnd - address))) return false;
         address = pageEnd;
     }
+    return true;
+}
+
+bool ShaderMemory::accessibleRun(void* context, std::uint64_t address, std::uint64_t bytes) {
+    auto& self = *static_cast<ShaderMemory*>(context);
+    if (self.pendingSpan != nullptr && !self.spanQuery) return false;
+    if (bytes == 0 || address % PageBytes != 0 || bytes % PageBytes != 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || self.overlapsInitial(address, address + bytes)) return false;
+    const auto end = address + bytes;
+    if (std::ranges::any_of(self.checkedRuns, [&](const CheckedRun& run) { return run.address <= address && end <= run.address + run.bytes; })) return true;
+    for (auto index = self.pageAtOrAfter(address); index < self.pages.size() && self.pages[index].first < end; ++index) {
+        const auto& page = *self.pages[index].second;
+        if (!page.wordwise && !page.lazy && !page.valid.All()) return false;
+    }
+    const auto backing = PageBacking(address, bytes);
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes)) || !self.settlePages(address, static_cast<std::size_t>(bytes))) return false;
+    self.checkedRuns.push_back({address, bytes, backing});
     return true;
 }
 
@@ -1500,6 +1526,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.readMemory = &read;
     runtime.readSpecializationMemory = &read;
     runtime.accessible = &accessible;
+    runtime.accessibleRun = &accessibleRun;
     runtime.pendingWrite = &pending;
     runtime.readWords = &readWords;
     runtime.stampWrites = &stampWrites;

@@ -8250,6 +8250,118 @@ void verifyPointerTableUnwrittenReuse() {
     std::puts("pointer table unwritten reuse passed");
 }
 
+std::uint64_t layoutTableBegin = 0;
+std::uint64_t layoutTableEnd = 0;
+std::uint64_t layoutQueuedPage = 0;
+std::uint64_t layoutMovedBegin = 0;
+std::uint64_t layoutMovedBytes = 0;
+std::uint64_t layoutRunQueries = 0;
+std::uint64_t layoutPageQueries = 0;
+
+void MapLayoutPagesAgain(std::uint64_t address, std::uint64_t bytes) {
+    auto* pages = reinterpret_cast<void*>(static_cast<std::uintptr_t>(address));
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(pages);
+    mutation.Add(pages, static_cast<std::size_t>(bytes), true, true, true);
+}
+
+AgcDriver::ShaderMemory::PendingWrite LayoutPageQuery(std::uint64_t address, std::size_t bytes, std::span<std::byte>) {
+    using Pending = AgcDriver::ShaderMemory::PendingWrite;
+    const auto touches = [&](std::uint64_t begin, std::uint64_t size) { return begin != 0u && address < begin + size && begin < address + bytes; };
+    if (!touches(layoutTableBegin, layoutTableEnd - layoutTableBegin)) return Pending::None;
+    ++(bytes > 4096u ? layoutRunQueries : layoutPageQueries);
+    if (touches(layoutMovedBegin, layoutMovedBytes)) MapLayoutPagesAgain(std::exchange(layoutMovedBegin, 0u), layoutMovedBytes);
+    return touches(layoutQueuedPage, 4096u) ? Pending::Sync : Pending::None;
+}
+
+void verifyLayoutPageRuns() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Palette = 0x40;
+    constexpr std::size_t PageBytes = 4096;
+    constexpr std::size_t Pages = (Palette + std::size_t{Abi::MaxKeys} * 32u + PageBytes - 1u) / PageBytes;
+    constexpr std::size_t Bytes = 0x210000;
+    constexpr std::uint32_t Lost = 100;
+    constexpr std::uint64_t Moved = 65536;
+    static_assert(Pages * PageBytes <= Bytes);
+    const bool runs = std::getenv("APS5_NO_PAGE_RUNS") == nullptr;
+    auto* root = AllocateWatchedTable(Bytes);
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root));
+    static std::array<std::uint32_t, 4> output{};
+    const auto outputV = TableV(output.data(), 0u, static_cast<std::uint32_t>(sizeof(output)));
+    std::copy(outputV.begin(), outputV.end(), root + 4);
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u)};
+    const std::vector<std::uint32_t> code{0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0x7e220500u, 0x8f128511u, 0xf40c0900u, 0x24000040u,
+        0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+    auto request = TableRequest(code, userData);
+    request.shader.codeAddress = 0x37000u;
+    request.target.bindlessImages = true;
+    layoutTableBegin = base;
+    layoutTableEnd = base + Bytes;
+    struct Outcome {
+        ImageTableSnapshot tables;
+        std::uint64_t reused = 0;
+        std::uint64_t runQueries = 0;
+        std::uint64_t pageQueries = 0;
+    };
+    const auto capture = [&](std::span<const MemoryRegion> initial = {}) {
+        const auto before = ResourceMaterializer::TableReuse().layoutShared;
+        layoutRunQueries = 0;
+        layoutPageQueries = 0;
+        AgcDriver::ShaderMemory memory(initial, nullptr, nullptr, nullptr, &LayoutPageQuery);
+        auto tables = memory.Capture(request)->snapshot.tables;
+        return Outcome{std::move(tables), ResourceMaterializer::TableReuse().layoutShared - before, layoutRunQueries, layoutPageQueries};
+    };
+    const auto unmapped = [](const Outcome& outcome, std::uint32_t record) { return outcome.tables.tables.at(0).codes.at(record) == Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped)); };
+    const auto check = [&](const Outcome& outcome, bool holds, std::uint64_t reused, std::uint64_t runQueries, bool everyPage, const std::string& what) {
+        const auto counts = std::to_string(outcome.reused) + " layouts reused, " + std::to_string(outcome.runQueries) + " runs and " + std::to_string(outcome.pageQueries) + " pages checked";
+        require(holds && outcome.reused == reused, ("layout page runs: " + what + ": " + counts).c_str());
+        require(outcome.runQueries == (runs ? runQueries : 0u) && (outcome.pageQueries >= Pages - 1u) == (everyPage || !runs), ("layout page runs: " + what + " was checked differently: " + counts).c_str());
+    };
+    constexpr std::uint32_t LostRecord = Lost * static_cast<std::uint32_t>(PageBytes) / 32u - Palette / 32u;
+
+    const auto first = capture();
+    check(first, first.tables.layoutOnly && !unmapped(first, 0u) && !unmapped(first, LostRecord) && !unmapped(first, Abi::MaxKeys - 1u), 0u, 0u, true, "the first capture of a column");
+    const auto held = capture();
+    check(held, held.tables == first.tables, 1u, 1u, false, "an unchanged column");
+
+    layoutQueuedPage = base + Lost * PageBytes;
+    const auto queued = capture();
+    layoutQueuedPage = 0u;
+    check(queued, queued.tables == first.tables, 1u, 1u, true, "a column with a write queued over one page");
+
+    const std::array<MemoryRegion, 1> initial{MemoryRegion{base + Lost * PageBytes, std::as_bytes(std::span<const std::uint32_t>(root + Lost * PageBytes / 4u, 16u))}};
+    const auto given = capture(initial);
+    check(given, given.tables == first.tables, 1u, 0u, true, "a column over a region given at construction");
+
+    ProtectTablePage(reinterpret_cast<std::uintptr_t>(root) + Lost * PageBytes, 0x01u);
+    const auto lost = capture();
+    check(lost, unmapped(lost, LostRecord) && !unmapped(lost, LostRecord - 1u) && !unmapped(lost, LostRecord + PageBytes / 32u), 0u, 0u, true, "a column that lost a page inside a run");
+    const auto lostAgain = capture();
+    check(lostAgain, lostAgain.tables == lost.tables, 1u, 2u, false, "a column with a hole");
+    ProtectTablePage(reinterpret_cast<std::uintptr_t>(root) + Lost * PageBytes, 0x04u);
+    const auto returned = capture();
+    check(returned, returned.tables == first.tables, 0u, 1u, true, "a column whose lost page returned");
+    const auto returnedAgain = capture();
+    check(returnedAgain, returnedAgain.tables == first.tables, 1u, 1u, false, "the column after its page returned");
+
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(root + Moved / 4u, static_cast<std::size_t>(Moved), true, true, true);
+    }
+    layoutMovedBegin = base + Moved;
+    layoutMovedBytes = Moved;
+    const auto moved = capture();
+    check(moved, layoutMovedBegin == 0u && moved.tables == first.tables, 2u, 2u, false, "a column whose pages were mapped again while it was checked");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(root + Moved / 4u);
+    }
+    layoutTableBegin = 0u;
+    layoutTableEnd = 0u;
+    std::cout << "layout page runs passed\n";
+}
+
 void verifyPointerImageTable() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -18178,6 +18290,10 @@ int main(int argc, char** argv) {
             verifyTableVouch();
             verifyTableSpanQuery();
             verifyTableEdgeStore();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--layout-page-runs") {
+            verifyLayoutPageRuns();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--selected-records-image-limit") {

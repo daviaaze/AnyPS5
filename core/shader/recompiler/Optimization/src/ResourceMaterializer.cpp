@@ -708,16 +708,27 @@ bool BindlessLayoutOnly() {
     return enabled;
 }
 
+bool LayoutPageRuns() {
+    static const bool enabled = std::getenv("APS5_NO_PAGE_RUNS") == nullptr;
+    return enabled;
+}
+
+struct LayoutRun {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    bool accessible = false;
+};
+
 struct LayoutMemo {
     ColumnKey key;
-    std::vector<std::pair<std::uint64_t, bool>> pages;
+    std::vector<LayoutRun> pages;
     std::vector<std::pair<std::uint64_t, bool>> words;
     ColumnContents contents;
     std::uint64_t low = 0;
     std::uint64_t high = 0;
 
     std::size_t Footprint() const {
-        return (pages.size() + words.size()) * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
+        return pages.size() * 6u + words.size() * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
     }
 };
 
@@ -1641,9 +1652,26 @@ private:
         if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
     }
 
+    bool RunHolds(const LayoutRun& run) {
+        if (run.accessible && run.bytes > PageBytes && LayoutPageRuns() && runtime.accessibleRun != nullptr && runtime.accessibleRun(runtime.userContext, run.address, run.bytes)) return true;
+        for (std::uint64_t offset = 0; offset < run.bytes; offset += PageBytes) {
+            if (WholePageAccessible(run.address + offset) != run.accessible) return false;
+        }
+        return true;
+    }
+
+    static std::vector<LayoutRun> PageRuns(const std::vector<std::pair<std::uint64_t, bool>>& pages) {
+        std::vector<LayoutRun> runs;
+        for (const auto& [page, accessible] : pages) {
+            if (!runs.empty() && runs.back().accessible == accessible && runs.back().address + runs.back().bytes == page) runs.back().bytes += PageBytes;
+            else runs.push_back({page, PageBytes, accessible});
+        }
+        return runs;
+    }
+
     bool LayoutHolds(const LayoutMemo& memo) {
-        for (const auto& [page, accessible] : memo.pages) {
-            if (WholePageAccessible(page) != accessible) return false;
+        for (const auto& run : memo.pages) {
+            if (!RunHolds(run)) return false;
         }
         for (const auto& [address, accessible] : memo.words) {
             if (Accessible(address, sizeof(std::uint32_t)) != accessible) return false;
@@ -1673,7 +1701,7 @@ private:
         std::sort(checks.words.begin(), checks.words.end());
         checks.words.erase(std::unique(checks.words.begin(), checks.words.end()), checks.words.end());
         found->key = key;
-        found->pages = std::move(checks.pages);
+        found->pages = PageRuns(checks.pages);
         found->words = std::move(checks.words);
         found->contents = records.contents;
         found->low = low;
