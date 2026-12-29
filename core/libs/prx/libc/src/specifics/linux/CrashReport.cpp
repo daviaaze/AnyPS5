@@ -20,7 +20,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <dlfcn.h>
 #include <exception>
 #include <fcntl.h>
 #include <pthread.h>
@@ -703,16 +702,9 @@ std::atomic<std::terminate_handler> g_nativeTerminate{nullptr};
 }
 
 [[maybe_unused]] const bool g_nativeTerminateInstalled = [] {
-    void* library = dlopen("libstdc++.so.6", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return false;
-    const auto get = reinterpret_cast<std::terminate_handler (*)()>(dlsym(library, "_ZSt13get_terminatev"));
-    const auto set = reinterpret_cast<std::terminate_handler (*)(std::terminate_handler)>(dlsym(library, "_ZSt13set_terminatePFvvE"));
-    if (get != nullptr && set != nullptr) {
-        g_nativeTerminate.store(get(), std::memory_order_release);
-        g_nativeTerminate.store(set(TerminateFromLibstdcxx), std::memory_order_release);
-    }
-    dlclose(library);
-    return get != nullptr && set != nullptr;
+    g_nativeTerminate.store(std::get_terminate(), std::memory_order_release);
+    g_nativeTerminate.store(std::set_terminate(TerminateFromLibstdcxx), std::memory_order_release);
+    return true;
 }();
 
 }
