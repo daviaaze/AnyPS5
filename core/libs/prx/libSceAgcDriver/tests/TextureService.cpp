@@ -1062,7 +1062,7 @@ void servedRangeTests(const Device& device) {
             fixture.write(record, false);
         }
         const std::array<std::uint64_t, 1> table{service.Register(fixture.Registration(0u, static_cast<std::uint32_t>(Pictures.size())))};
-        const auto expect = [&](Served wanted, const std::string& what, std::uint64_t whole = Pictures.size()) {
+        const auto expect = [&](Served wanted, const std::string& what, std::uint64_t whole = 7u) {
             if (!proofs) wanted = {0u, 3u, whole, wanted.stale};
             const auto before = service.Totals();
             service.Serve(table, recorder);
