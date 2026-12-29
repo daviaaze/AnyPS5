@@ -130,8 +130,6 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
     auto copy = std::make_shared<DispatchVariant>();
     copy->runs = donor.runs;
     copy->runBases = donor.runBases;
-    const auto donorWords = CapturedWords(donor);
-    copy->words = donorWords;
     copy->forgetSerial = donor.forgetSerial;
     copy->registeredViews = donor.registeredViews;
     copy->shader = donor.shader;
@@ -154,27 +152,37 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
         shifts.push_back({oldBase, oldBase + bytes, newBase - oldBase});
     };
     for (const auto& move : userDescriptors) addDescriptor(move.from, move.to);
-    std::vector<std::size_t> offsets(copy->runs.size());
-    std::size_t total = 0;
-    for (std::size_t run = 0; run < copy->runs.size(); ++run) {
-        offsets[run] = total;
-        total += static_cast<std::size_t>((copy->runs[run].second - copy->runs[run].first) / sizeof(std::uint32_t));
-    }
-    if (total > copy->words.size()) return nullptr;
+    std::vector<ShaderRecompiler::MemoryRegion> regions;
+    appendEntryRegions(donor, regions);
+    const auto originalWords = [&](std::size_t run) -> std::span<const std::uint32_t> {
+        const auto bytes = regions[run].bytes;
+        return {reinterpret_cast<const std::uint32_t*>(bytes.data()), bytes.size() / sizeof(std::uint32_t)};
+    };
+    std::vector<std::span<const std::uint32_t>> words;
+    words.reserve(regions.size());
+    for (std::size_t run = 0; run < regions.size(); ++run) words.push_back(originalWords(run));
+    const auto total = CapturedWordCount(donor);
+    std::unique_ptr<std::uint32_t[]> movedWords;
+    std::size_t movedCount = 0;
+    std::vector<std::uint8_t> moved(copy->runs.size());
     const auto compare = [&](std::size_t run, std::uint64_t delta, bool nested) {
-        const auto count = static_cast<std::size_t>((copy->runs[run].second - copy->runs[run].first) / sizeof(std::uint32_t));
+        const auto was = words[run];
+        const auto count = was.size();
         copy->runs[run].first += delta;
         copy->runs[run].second += delta;
-        const std::span<const std::uint32_t> was(donorWords.data() + offsets[run], count);
-        const std::span<std::uint32_t> now(copy->words.data() + offsets[run], count);
-        std::array<std::uint32_t, 64> content;
-        for (std::size_t done = 0; done < count; done += content.size()) {
-            const auto chunk = std::min<std::size_t>(count - done, content.size());
-            if (GuestMemory::CopyMapped(copy->runs[run].first + done * sizeof(std::uint32_t), std::as_writable_bytes(std::span(content).first(chunk))) != GuestMemory::Compare::Equal) {
+        moved[run] = true;
+        if (count == 0) return true;
+        if (movedWords == nullptr) movedWords = std::make_unique_for_overwrite<std::uint32_t[]>(total);
+        const auto now = std::span(movedWords.get() + movedCount, count);
+        movedCount += count;
+        words[run] = now;
+        constexpr std::size_t CopyWords = 64;
+        for (std::size_t done = 0; done < count; done += CopyWords) {
+            const auto chunk = std::min(count - done, CopyWords);
+            if (GuestMemory::CopyMapped(copy->runs[run].first + done * sizeof(std::uint32_t), std::as_writable_bytes(now.subspan(done, chunk))) != GuestMemory::Compare::Equal) {
                 ++counters.unreadable;
                 return false;
             }
-            std::copy_n(content.begin(), chunk, now.begin() + static_cast<std::ptrdiff_t>(done));
         }
         for (std::size_t at = 0; at < count;) {
             if (now[at] == was[at]) {
@@ -204,12 +212,10 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
         }
         return true;
     };
-    std::vector<bool> moved(copy->runs.size(), false);
     for (std::size_t run = 0; run < copy->runs.size(); ++run) {
         const auto origin = copy->runBases[run];
         const auto move = std::find_if(moves.begin(), moves.end(), [&](const DispatchUserMove& candidate) { return !candidate.descriptor && static_cast<std::int8_t>(candidate.index) == origin; });
         if (move == moves.end()) continue;
-        moved[run] = true;
         if (!compare(run, static_cast<std::uint64_t>(AlignedBase(move->to)) - static_cast<std::uint64_t>(AlignedBase(move->from)), false)) return nullptr;
     }
     for (std::size_t run = 0; run < copy->runs.size(); ++run) {
@@ -225,9 +231,9 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
         if (!compare(run, shift->delta, true)) return nullptr;
     }
     for (std::size_t run = 0; run < copy->runs.size() && !descriptors.empty(); ++run) {
-        const auto count = static_cast<std::size_t>((donor.runs[run].second - donor.runs[run].first) / sizeof(std::uint32_t));
-        const std::span<const std::uint32_t> was(donorWords.data() + offsets[run], count);
-        const std::span<const std::uint32_t> now(copy->words.data() + offsets[run], count);
+        const auto was = originalWords(run);
+        const auto now = words[run];
+        const auto count = was.size();
         for (std::size_t at = 0; at + DescriptorWords <= count; ++at) {
             const auto kept = std::any_of(descriptors.begin(), descriptors.end(), [&](const auto& pair) {
                 return std::equal(pair.first.begin(), pair.first.end(), was.begin() + static_cast<std::ptrdiff_t>(at)) && std::equal(pair.first.begin(), pair.first.end(), now.begin() + static_cast<std::ptrdiff_t>(at));
@@ -306,7 +312,13 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
             ++counters.recipesDropped;
         }
     }
-    ShareDispatchWords(*copy);
+    if (!donor.chunks.empty()) {
+        ShareRelocatedCapturedWords(*copy, donor, words, moved);
+    } else {
+        copy->words.reserve(total);
+        for (const auto run : words) copy->words.insert(copy->words.end(), run.begin(), run.end());
+        ShareDispatchWords(*copy);
+    }
     return copy;
 }
 

@@ -120,6 +120,7 @@ struct DispatchVariant {
 std::size_t CapturedWordCount(const DispatchVariant& variant);
 std::vector<std::uint32_t> CapturedWords(const DispatchVariant& variant);
 void ShareCapturedWords(DispatchVariant& variant);
+void ShareRelocatedCapturedWords(DispatchVariant& variant, const DispatchVariant& donor, std::span<const std::span<const std::uint32_t>> words, std::span<const std::uint8_t> moved);
 bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right);
 
 struct CapturedChunkFootprint {

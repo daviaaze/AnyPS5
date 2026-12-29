@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include <algorithm>
 #include <cassert>
 
@@ -21,7 +22,12 @@ std::uint64_t hashChunk(ChunkRuns runs, ChunkWords words) {
         mix(begin);
         mix(end);
     }
-    for (const auto word : words) mix(word);
+    if (words.size_bytes() >= GuestMemory::DigestStripeBytes) {
+        const auto bytes = std::as_bytes(words);
+        mix(GuestMemory::PageDigest(bytes.data(), bytes.size()));
+    } else {
+        for (const auto word : words) mix(word);
+    }
     return hash;
 }
 
@@ -37,14 +43,19 @@ bool SameCapturedChunk(const CapturedChunk& left, const CapturedChunk& right) {
 
 namespace {
 
+std::size_t chunkEnd(ChunkRuns runs, std::size_t first) {
+    const auto page = runs[first].first / ChunkPageBytes;
+    auto last = first + 1;
+    while (last < runs.size() && runs[last].first / ChunkPageBytes == page) ++last;
+    return last;
+}
+
 template<class Lookup>
 std::vector<std::shared_ptr<const CapturedChunk>> chunkCapturedRuns(ChunkRuns runs, ChunkWords words, Lookup lookup) {
     std::vector<std::shared_ptr<const CapturedChunk>> chunks;
     std::size_t offset = 0;
     for (std::size_t first = 0; first < runs.size();) {
-        const auto page = runs[first].first / ChunkPageBytes;
-        auto last = first + 1;
-        while (last < runs.size() && runs[last].first / ChunkPageBytes == page) ++last;
+        const auto last = chunkEnd(runs, first);
         std::size_t count = 0;
         for (auto run = first; run < last; ++run) count += static_cast<std::size_t>((runs[run].second - runs[run].first) / sizeof(std::uint32_t));
         if (offset + count > words.size()) return {};
@@ -103,6 +114,35 @@ std::vector<std::uint32_t> CapturedWords(const DispatchVariant& variant) {
 
 void ShareCapturedWords(DispatchVariant& variant) {
     shareCapturedWords(variant, NoChunkLookup);
+}
+
+void ShareRelocatedCapturedWords(DispatchVariant& variant, const DispatchVariant& donor, std::span<const ChunkWords> words, std::span<const std::uint8_t> moved) {
+    std::size_t donorFirst = 0;
+    std::size_t donorIndex = 0;
+    variant.chunks.reserve(donor.chunks.size());
+    for (std::size_t first = 0; first < variant.runs.size();) {
+        const auto last = chunkEnd(variant.runs, first);
+        while (donorFirst < first) donorFirst += donor.chunks[donorIndex++]->runs.size();
+        const auto count = last - first;
+        const auto dirty = moved.subspan(first, count);
+        if (donorFirst == first && donor.chunks[donorIndex]->runs.size() == count &&
+            std::ranges::none_of(dirty, [](std::uint8_t run) { return run != 0; })) {
+            variant.chunks.push_back(donor.chunks[donorIndex]);
+        } else {
+            const auto runs = ChunkRuns(variant.runs).subspan(first, count);
+            const auto group = words.subspan(first, count);
+            auto chunk = std::make_shared<CapturedChunk>();
+            chunk->runs.assign(runs.begin(), runs.end());
+            std::size_t wordCount = 0;
+            for (const auto run : group) wordCount += run.size();
+            chunk->words.reserve(wordCount);
+            for (const auto run : group) chunk->words.insert(chunk->words.end(), run.begin(), run.end());
+            chunk->hash = hashChunk(chunk->runs, chunk->words);
+            variant.chunks.push_back(std::move(chunk));
+        }
+        first = last;
+    }
+    variant.chunksUnpublished = !variant.chunks.empty();
 }
 
 void CapturedChunkTable::Share(DispatchVariant& variant) const {

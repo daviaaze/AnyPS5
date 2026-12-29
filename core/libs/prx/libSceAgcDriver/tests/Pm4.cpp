@@ -132,6 +132,29 @@ struct DriverTestAccess {
         return driver.dispatchCache.contains(key);
     }
 
+    static void LearnDispatchDonor(std::uint64_t identity, std::uint64_t key, const DispatchVariant& donor, std::span<const std::uint32_t> userData) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        driver.learnDispatchRelocation(identity, key, donor, userData);
+    }
+
+    static std::shared_ptr<DispatchVariant> LookupRelocatedDispatch(std::uint64_t identity, std::uint64_t key, std::span<const std::uint32_t> userData) {
+        auto& driver = Driver::Get();
+        driver.relocateDispatchEntry(identity, key, userData);
+        auto start = std::chrono::steady_clock::now();
+        auto lap = start;
+        std::array<double, DriverPhaseCount> phaseMs{};
+        DispatchPhaseTiming timing{false, start, phaseMs, lap};
+        std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
+        std::shared_ptr<DispatchVariant> variant;
+        std::vector<ShaderRecompiler::MemoryRegion> captured;
+        std::vector<std::uint32_t> liveWords;
+        bool dataHit = false, cached = false, validated = false, missedDiffering = false;
+        std::shared_ptr<DispatchEntry> missedEntry;
+        driver.lookupDispatch(identity, {}, key, false, false, false, {}, timing, phaseMs, compiled, variant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
+        return cached ? variant : nullptr;
+    }
+
     static void EraseDispatch(std::uint64_t key) {
         auto& driver = Driver::Get();
         std::lock_guard lock(driver.dispatchCacheMutex);
@@ -4137,6 +4160,35 @@ void testDispatchCacheSharedPages() {
     Access::ClearDispatch();
 }
 
+void testRelocatedDispatchCache() {
+    using namespace AgcDriver::DriverDetail;
+    using Access = DriverTestAccess;
+    alignas(4096) std::array<std::uint32_t, 3072> memory{};
+    memory[0] = memory[2048] = 11;
+    memory[4] = 22;
+    memory[1024] = 33;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory.data());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> runs{{
+        {base, base + 4}, {base + 16, base + 20}, {base + 4096, base + 4100},
+    }};
+    const std::array<std::uint32_t, 3> words{11, 22, 33};
+    auto donor = Access::DispatchVariantOver(runs, words);
+    donor->runBases = {0, -1, -1};
+    donor->relocatableWords = 1;
+    constexpr std::uint64_t Identity = 0x1000, DonorKey = 8000, TargetKey = 8001;
+    check(Access::InsertDispatch(DonorKey, donor), "dispatch relocation donor was not retained");
+    Access::LearnDispatchDonor(Identity, DonorKey, *donor, std::array<std::uint32_t, 1>{0x1000});
+    const std::array<std::uint32_t, 1> destination{0x3000};
+    const auto relocated = Access::LookupRelocatedDispatch(Identity, TargetKey, destination);
+    check(relocated != nullptr && relocated->chunks.size() == 3 && relocated->chunks.back() == donor->chunks.back(), "relocation did not split the moved page group and retain the untouched chunk");
+    check(relocated->runs.front().first == base + 8192 && std::ranges::equal(CapturedWords(*relocated), words), "relocation reordered or lost captured words");
+    Access::EraseDispatch(DonorKey);
+    check(Access::LookupRelocatedDispatch(Identity, TargetKey, destination) == relocated, "a repeated dispatch did not hit its relocated entry after the donor was evicted");
+    memory[2048] ^= 1u;
+    check(Access::LookupRelocatedDispatch(Identity, TargetKey, destination) == nullptr, "a repeated dispatch hit after its relocated guest bytes changed");
+    Access::ClearDispatch();
+}
+
 int main(int argc, char** argv) {
     mainStart = std::chrono::steady_clock::now();
     try {
@@ -4153,6 +4205,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "dispatch-cache-shared-pages") {
             testDispatchCacheSharedPages();
+            testRelocatedDispatchCache();
             LibcRunShutdown_nid_postfix();
             std::puts("PM4 dispatch cache shared pages test passed");
             return 0;
