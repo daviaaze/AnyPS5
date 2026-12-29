@@ -36,6 +36,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -966,7 +967,7 @@ void tableNameTests(const Device& device) {
     Require(!service.Find(retired).has_value(), "the retired entry stayed available");
     serve(table, {1u, 0u, 1u, 64u}, "serve after an entry was retired");
     Require(service.Find(retired).has_value(), "the retired key was not installed again");
-    serve(other, {1u, 0u, 1u, 64u}, "serve of the other table after an entry was retired");
+    serve(other, {1u, 0u, 1u, 65u}, "serve of the other table after an entry was retired");
 
     struct ResolverFailure : std::logic_error { using std::logic_error::logic_error; };
     rewrite(13u, {13u, 7u, 1007u, true});
@@ -986,13 +987,14 @@ void tableNameTests(const Device& device) {
 
 void unstoredRefusalTests(const Device& device) {
     using Access = AgcDriver::Graphics::TextureServiceTestAccess;
-    for (const bool lazy : {false, true}) {
+    for (const auto eager : {std::numeric_limits<std::uint32_t>::max(), 64u, 63u}) {
+        const bool lazy = eager < 64u;
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
         TextureService::Options options;
         options.worker = false;
-        options.lazyModeRefusals = lazy;
+        options.eagerRefusalRecords = eager;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         fixture.mask = 63u;
@@ -1042,7 +1044,7 @@ std::vector<WalkStep> randomWalk(const Device& device, bool wholeTableWalks, boo
     options.budgetBytes = 32u * TextureService::PageBytes;
     options.idleSubmits = 2u;
     options.wholeTableWalks = wholeTableWalks;
-    options.lazyModeRefusals = lazyModeRefusals;
+    if (lazyModeRefusals) options.eagerRefusalRecords = 0u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     fixture.resolver->dcc = {3u, 11u, 30u};

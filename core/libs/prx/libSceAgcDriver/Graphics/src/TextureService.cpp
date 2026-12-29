@@ -108,6 +108,7 @@ bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
 }
 
 constexpr std::size_t RefusedModeSlots = std::size_t{1} << 20u;
+constexpr std::uint32_t EagerRefusalRecords = 4096u;
 
 std::uint64_t ModeRefusalTag(const DeviceImageKeys::Key& key) {
     constexpr std::uint64_t Multiplier = 0x9e3779b97f4a7c15ull;
@@ -192,7 +193,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     options.idleSubmits = EnvironmentNumber("APS5_BINDLESS_IDLE_SUBMITS", options.idleSubmits);
     options.keepPresents = std::max<std::uint64_t>(1u, EnvironmentNumber("APS5_BINDLESS_KEEP_PRESENTS", options.keepPresents));
     options.wholeTableWalks = std::getenv("APS5_NO_BINDLESS_DIFF") != nullptr;
-    options.lazyModeRefusals = std::getenv("APS5_NO_LAZY_REFUSALS") == nullptr;
+    if (std::getenv("APS5_NO_LAZY_REFUSALS") == nullptr) options.eagerRefusalRecords = EagerRefusalRecords;
     return options;
 }
 
@@ -355,9 +356,10 @@ bool TextureService::readTable(TableReadJob& job) {
             }
         }
     }
+    const bool lazyRefusals = registration.records > options.eagerRefusalRecords;
     {
         std::lock_guard lock(mutex);
-        std::erase_if(wanted, [&](const DeviceImageKeys::Key& key) { return refusedMode(key) || entries.contains(key); });
+        std::erase_if(wanted, [&](const DeviceImageKeys::Key& key) { return (lazyRefusals && refusedMode(key)) || entries.contains(key); });
     }
     std::vector<BindlessPrepared> prepared;
     prepared.reserve(wanted.size());
@@ -366,7 +368,7 @@ bool TextureService::readTable(TableReadJob& job) {
     const auto found = tables.find(job.id);
     if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
     auto& tracked = found->second;
-    dropModeRefusals(prepared);
+    if (lazyRefusals) dropModeRefusals(prepared);
     tracked.words = std::move(shape.words);
     ++victimEpoch;
     tracked.surfaceEpoch = ~std::uint64_t{0};
@@ -1004,7 +1006,8 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 continue;
             }
             if (!item.permanent && item.mappingSerial != memory->MappingSerial()) mappingSerial = item.mappingSerial;
-            if (missed && !(item.modeRefusal && options.lazyModeRefusals) && missedKeys.insert(item.key).second && liveKeys.contains(item.key)) {
+            const bool lazyRefusal = item.modeRefusal && options.eagerRefusalRecords != std::numeric_limits<std::uint32_t>::max();
+            if (missed && !lazyRefusal && missedKeys.insert(item.key).second && liveKeys.contains(item.key)) {
                 ++liveSurfaceEpoch;
                 ++namedSurfaceEpoch;
             }
@@ -1193,7 +1196,6 @@ bool TextureService::refusedMode(const DeviceImageKeys::Key& key) const {
 }
 
 void TextureService::dropModeRefusals(std::vector<BindlessPrepared>& prepared) {
-    if (!options.lazyModeRefusals) return;
     std::erase_if(prepared, [&](const BindlessPrepared& item) {
         if (!item.modeRefusal) return false;
         if (refusedModes.empty()) refusedModes.resize(RefusedModeSlots);
@@ -1224,6 +1226,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
         return;
     }
     const std::uint64_t width = tracked.registration.uses.size();
+    const bool lazyRefusals = tracked.registration.records > options.eagerRefusalRecords;
     std::vector<NamedEntry> fresh;
     std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> absent;
     const auto name = [&](std::uint64_t position, KeyedEntry& found) {
@@ -1233,7 +1236,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
         auto next = record * width;
         for (const auto& key : ProjectRecordKeys(tracked.words, tracked.registration.uses, record)) {
             const auto position = next++;
-            if (refusedMode(key)) continue;
+            if (lazyRefusals && refusedMode(key)) continue;
             if (const auto found = entries.find(key); found != entries.end()) name(position, *found);
             else if (!missPendingKeys.contains(key)) absent.emplace_back(position, key);
         }
@@ -1254,7 +1257,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
         lock.unlock();
         for (const auto& key : wanted) prepared.push_back(prepare(key));
         lock.lock();
-        dropModeRefusals(prepared);
+        if (lazyRefusals) dropModeRefusals(prepared);
         commitPrepared(prepared, recorder, lock, false, &tracked);
         if (tracked.bindTicket != ticket || evictionEpoch != targetEpoch || tracked.onDemand) {
             tracked.evictionEpoch = targetEpoch;

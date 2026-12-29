@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <list>
 #include <functional>
 #include <map>
@@ -134,7 +135,7 @@ public:
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
         bool wholeTableWalks = false;
-        bool lazyModeRefusals = false;
+        std::uint32_t eagerRefusalRecords = std::numeric_limits<std::uint32_t>::max();
     };
 
     struct Counts {
