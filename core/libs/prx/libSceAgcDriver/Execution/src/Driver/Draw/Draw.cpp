@@ -423,7 +423,7 @@ bool AnyRecordSeemsToDraw(const Pm4::DrawParameters::IndirectDraw& indirect, con
     return false;
 }
 
-enum class HeldReason : std::size_t { Known, NoDecode, Size, NullVertex, NullFragment, NullOther, Bda, Buffer, Storage, Gds, Count };
+enum class HeldReason : std::size_t { Known, Declared, NoDecode, Size, NullVertex, NullFragment, NullOther, Bda, Buffer, Storage, Gds, Count };
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HeldReason::Count)> heldReasons{};
 
 void noteHeld(HeldReason reason) {
@@ -433,7 +433,7 @@ void noteHeld(HeldReason reason) {
     static std::atomic<std::uint64_t> total{0};
     const auto count = ++total;
     if (count % 262144u != 0u && (count > 262144u || (count & (count - 1u)) != 0u)) return;
-    constexpr std::array<const char*, static_cast<std::size_t>(HeldReason::Count)> names{"targets only", "no decode", "stage count", "no variant (vertex)", "no variant (fragment)", "no variant (other)", "BDA stores", "written buffer", "storage image", "GDS"};
+    constexpr std::array<const char*, static_cast<std::size_t>(HeldReason::Count)> names{"targets only", "stage writes declared", "no decode", "stage count", "no variant (vertex)", "no variant (fragment)", "no variant (other)", "BDA stores", "written buffer", "storage image", "GDS"};
     std::string text;
     for (std::size_t i = 0; i < names.size(); ++i) {
         char item[64];
@@ -459,6 +459,17 @@ std::optional<HeldReason> writesBeyondTargets(const ShaderRecompiler::RecompileR
             }
         }
     }
+    return std::nullopt;
+}
+
+std::optional<HeldReason> undeclaredWrites(const ShaderRecompiler::RecompileResult& compiled, std::vector<DrawFinisher::Range>& writes) {
+    static const bool declares = std::getenv("APS5_NO_HELD_STAGE_WRITES") == nullptr;
+    const auto reason = writesBeyondTargets(compiled);
+    if (!reason || !declares) return reason;
+    bool bounded = false;
+    const auto ranges = DispatchWriteRanges(compiled, bounded);
+    if (!bounded) return reason;
+    writes.insert(writes.end(), ranges.begin(), ranges.end());
     return std::nullopt;
 }
 
@@ -490,6 +501,7 @@ DrawFinisher::Pending heldWrites(const DrawTail& tail) {
         return held;
     }
     const auto& roles = tail.decode->roles;
+    std::vector<DrawFinisher::Range> stageWrites;
     for (std::size_t i = 0; i < tail.matched.size(); ++i) {
         if (i < roles.size() && roles[i] == ShaderRecompiler::ProgramRole::GeometryBack) continue;
         const auto& variant = tail.matched[i];
@@ -514,19 +526,20 @@ DrawFinisher::Pending heldWrites(const DrawTail& tail) {
             }
             continue;
         }
-        if (const auto reason = writesBeyondTargets(*variant->compiled)) {
+        if (const auto reason = undeclaredWrites(*variant->compiled, stageWrites)) {
             noteHeld(*reason);
             return held;
         }
         if (i < tail.stageData.size() && tail.stageData[i].compiled != nullptr) {
-            if (const auto reason = writesBeyondTargets(*tail.stageData[i].compiled)) {
+            if (const auto reason = undeclaredWrites(*tail.stageData[i].compiled, stageWrites)) {
                 noteHeld(*reason);
                 return held;
             }
         }
     }
-    noteHeld(HeldReason::Known);
+    noteHeld(stageWrites.empty() ? HeldReason::Known : HeldReason::Declared);
     held.writes = DrawWriteRanges(tail.decode->state, {}, ExactDrawWrites());
+    held.writes.insert(held.writes.end(), stageWrites.begin(), stageWrites.end());
     held.unknown = false;
     return held;
 }
