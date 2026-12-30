@@ -142,8 +142,13 @@ public:
         std::size_t maxIdleTables = 4096u;
         bool wholeTableWalks = false;
         bool wholeSurfaceChecks = false;
+        bool tableProofsOnly = false;
+        std::uint32_t recordsPerPart = 2048u;
+        std::uint32_t keysPerPart = 16u;
         std::uint32_t eagerRefusalRecords = std::numeric_limits<std::uint32_t>::max();
     };
+
+    enum class ServeStage : std::size_t { Lock, Decode, Names, List, Collect, Prove, Check, Replace, Finish, Publish, Count };
 
     struct Counts {
         std::uint64_t registered = 0;
@@ -165,6 +170,7 @@ public:
         std::uint64_t recordsChanged = 0;
         std::uint64_t boundTables = 0;
         std::uint64_t boundRecords = 0;
+        std::uint64_t splitWalks = 0;
         std::uint64_t unstoredRefusals = 0;
         std::uint64_t surfacesListed = 0;
         std::uint64_t revalidated = 0;
@@ -173,6 +179,11 @@ public:
         std::uint64_t servedStale = 0;
         std::uint64_t provedRanges = 0;
         std::uint64_t checkedRanges = 0;
+        std::uint64_t adoptedRanges = 0;
+        std::uint64_t openedUncollected = 0;
+        std::uint64_t openedUnproved = 0;
+        std::uint64_t openedPending = 0;
+        std::uint64_t openedWritten = 0;
         std::uint64_t surfaceRebuilds = 0;
         std::uint64_t surfaceLookups = 0;
         std::uint64_t refreshed = 0;
@@ -186,6 +197,9 @@ public:
         std::uint64_t postponedKeys = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(ServeStage::Count)> stageNanoseconds{};
+        std::uint64_t servedTables = 0;
+        std::uint64_t servedMemories = 0;
         std::uint64_t presentWaits = 0;
         std::uint64_t presentWaitNanoseconds = 0;
         std::uint64_t queued = 0;
@@ -246,6 +260,13 @@ private:
     friend struct TextureServiceTestAccess;
 
     enum class TableState { Queued, Reading, Prepared, Done };
+    struct SurfaceProof {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t mapping = 0;
+        std::uint64_t released = 0;
+    };
     struct Entry {
         DeviceImageValue value;
         BindlessResolution resolution;
@@ -254,6 +275,7 @@ private:
         bool retryProducer = false;
         bool producerPending = false;
         std::uint64_t listed = 0;
+        SurfaceProof* proof = nullptr;
         bool Live() const { return resolution.owner != nullptr || retryProducer; }
         bool HasSurface() const { return Live() && resolution.bytes != 0u; }
     };
@@ -269,6 +291,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         std::vector<std::size_t> order;
         std::vector<std::size_t> firsts;
+        std::span<const std::size_t> SurfacesOf(std::size_t range) const { return std::span(order).subspan(firsts[range], firsts[range + 1u] - firsts[range]); }
     };
     struct ProofEpochs {
         std::uint64_t weakened = 0;
@@ -293,6 +316,7 @@ private:
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
         std::uint64_t lastUsed = 0;
+        std::uint64_t servedFrame = ~std::uint64_t{0};
         std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
@@ -328,6 +352,7 @@ private:
     struct OwnerRef {
         std::uint64_t bytes = 0;
         std::uint32_t references = 0;
+        SurfaceProof proof;
     };
     struct KeyHash {
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
@@ -340,6 +365,8 @@ private:
     bool failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
+    std::vector<BindlessPrepared> prepareKeys(std::span<const DeviceImageKeys::Key> keys);
+    std::vector<DeviceImageKeys::Key> unknownKeys(const Tracked& shape, bool lazyRefusals);
     void prepareServedTable(Tracked& table, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
     void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed = false, const Tracked* primed = nullptr);
@@ -357,6 +384,9 @@ private:
     bool namesCurrent(const Tracked& table) const;
     bool needsBinding(const Tracked& table) const;
     void listSurfaces(Tracked& table);
+    std::uint64_t sharedProof(std::span<Entry* const> located, std::span<const std::size_t> surfaces, std::uint64_t released, std::uint64_t mapping) const;
+    static void weakenProof(SurfaceProof* proof, std::uint64_t generation);
+    void markServe(ServeStage stage);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t refuseMode(const BindlessPrepared& prepared);
@@ -445,6 +475,9 @@ private:
     std::uint64_t frame = 0;
     std::uint64_t seenSerial = 0;
     std::uint64_t serveSerial = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(ServeStage::Count)> serveStages{};
+    std::chrono::steady_clock::time_point serveMark;
+    std::unordered_map<std::uint64_t, std::uint64_t> servedMemories;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;

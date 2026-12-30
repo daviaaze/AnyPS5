@@ -678,13 +678,15 @@ public:
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         const auto count = ++prepares;
-        if (std::exchange(settleOnPrepare, false)) {
+        if (settleOnPrepare) {
+            settleOnPrepare = false;
             producer.reset();
             producers.clear();
             ++producerSerial;
         }
         const auto image = key[0] & 0xffffu;
         Require(image < DistinctImages, "the test T# names no test image");
+        if (brokenImage == image) throw std::logic_error("injected texture preparation failure");
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
         if (key[2] == PermanentMode) throw AgcDriver::Graphics::BindlessKeyRefusal("AGC graphics: the test resolver refuses this T# for any mapping");
         if (key[2] == MismatchedMode) {
@@ -727,12 +729,20 @@ public:
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
+        auto& content = contents[resolution.owner.get()];
+        content = std::max(content, prepared.generation);
 #ifdef APS5_AGC_ALLOCATION_COUNT
         if (failAllocation >= 0) SetAllocationFailureCountdown_nid_no_patch(std::exchange(failAllocation, -1));
 #endif
         return resolution;
     }
     bool Current(const BindlessResolution& resolution) override { return !released.contains(resolution.owner); }
+    bool Holds(const std::shared_ptr<void>& owner, std::uint32_t image) const {
+        const auto place = placed.find(image);
+        const auto address = place == placed.end() ? Surface(image) : place->second.first;
+        const auto bytes = place == placed.end() ? TextureService::PageBytes : place->second.second;
+        return !released.contains(owner) && memory.Unchanged(address, static_cast<std::size_t>(bytes), contents.at(owner.get()));
+    }
     std::optional<std::uint64_t> ReleaseEpoch() override { return released.size(); }
     void Release(std::uint32_t image) { released.insert(std::exchange(owners[image], std::make_shared<std::uint32_t>(image))); }
     void ScanProducerRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> pending) override {
@@ -789,8 +799,10 @@ public:
     std::uint64_t ownerlessPrepared = 0;
     std::uint64_t ownerlessUnprepared = 0;
     std::set<std::shared_ptr<void>> released;
+    std::map<const void*, std::uint64_t> contents;
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
+    std::optional<std::uint32_t> brokenImage;
     bool settleOnScan = false;
 
 private:
@@ -1134,6 +1146,7 @@ void servedRangeTests(const Device& device) {
         TextureService::Options options;
         options.worker = false;
         options.wholeSurfaceChecks = !proofs;
+        options.tableProofsOnly = true;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         auto& memory = *fixture.memory;
@@ -1235,6 +1248,82 @@ void servedRangeTests(const Device& device) {
     std::cout << "served ranges: checked again when written, uncollected, awaiting a producer, remapped or without one of its textures\n";
 }
 
+void sharedProofTests(const Device& device) {
+    struct Served {
+        std::uint64_t proved = 0;
+        std::uint64_t opened = 0;
+        std::uint64_t checked = 0;
+        std::uint64_t stale = 0;
+        bool operator==(const Served&) const = default;
+    };
+    constexpr std::array<std::uint32_t, 7> Pictures{0u, 1u, 2u, 3u, 10u, 11u, 20u};
+    for (const bool shared : {true, false}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        options.tableProofsOnly = !shared;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto& memory = *fixture.memory;
+        auto& resolver = *fixture.resolver;
+        memory.proofs = true;
+        for (std::uint32_t record = 0; record < Pictures.size(); ++record) {
+            fixture.records[record] = {Pictures[record], 7u, record, true};
+            fixture.write(record, false);
+        }
+        const auto add = [&](std::uint64_t interfaceId) { return service.Register(BindlessTableRegistration{fixture.Address(0u), static_cast<std::uint32_t>(Pictures.size()), 32u, {BindlessUse{interfaceId, 0u, {}}}}); };
+        const std::array<std::uint64_t, 1> first{add(InterfaceId)};
+        const std::array<std::uint64_t, 1> second{add(InterfaceId + 1u)};
+        const auto expect = [&](const std::array<std::uint64_t, 1>& table, Served sharing, Served alone, const std::string& what) {
+            const auto wanted = shared ? sharing : alone;
+            const auto before = service.Totals();
+            service.Serve(table, recorder);
+            const auto after = service.Totals();
+            const Served served{after.provedRanges - before.provedRanges, after.checkedRanges - before.checkedRanges, after.servedChecked - before.servedChecked, after.servedStale - before.servedStale};
+            const auto text = [](const Served& counts) { return std::to_string(counts.proved) + " ranges proved, " + std::to_string(counts.opened) + " checked, " + std::to_string(counts.checked) + " surfaces checked and " + std::to_string(counts.stale) + " stale"; };
+            Require(served == wanted, what + (shared ? ": " : " without shared proofs: ") + text(served) + ", expected " + text(wanted));
+        };
+        expect(first, {0u, 3u, 7u, 0u}, {0u, 3u, 7u, 0u}, "first serve of the first table");
+        expect(second, {3u, 0u, 0u, 0u}, {0u, 3u, 7u, 0u}, "first serve of a table with another interface over the same images");
+
+        memory.Touch(resolver.Surface(1u), 4u);
+        expect(first, {2u, 1u, 4u, 1u}, {2u, 1u, 4u, 1u}, "serve after one surface was written");
+        expect(second, {2u, 1u, 4u, 1u}, {2u, 1u, 4u, 1u}, "serve of the other table before the written image was checked again");
+        expect(first, {2u, 1u, 4u, 0u}, {2u, 1u, 4u, 0u}, "serve after the written surface was replaced");
+        expect(second, {3u, 0u, 0u, 0u}, {2u, 1u, 4u, 0u}, "serve of the other table after the written image was checked again");
+
+        memory.Touch(resolver.Surface(20u), 4u);
+        expect(first, {2u, 1u, 1u, 1u}, {2u, 1u, 1u, 1u}, "serve after the surface of a range was written");
+        expect(first, {2u, 1u, 1u, 0u}, {2u, 1u, 1u, 0u}, "serve after that surface was replaced");
+        expect(second, {3u, 0u, 0u, 0u}, {2u, 1u, 1u, 1u}, "serve of the other table once its own proof was outdated and the image's was not");
+        Require(service.Owner(Abi::MakeKey(Descriptor(20u, 7u, 6u), InterfaceId + 1u, 0u)) == service.Owner(Abi::MakeKey(Descriptor(20u, 7u, 6u), InterfaceId, 0u)), "two interfaces of one surface hold different images");
+
+        resolver.Release(2u);
+        expect(first, {2u, 1u, 4u, 1u}, {0u, 3u, 7u, 1u}, "serve after a texture was released");
+        expect(second, {2u, 1u, 4u, 1u}, {0u, 3u, 7u, 1u}, "serve of the other table after a texture was released");
+        expect(first, {2u, 1u, 4u, 0u}, {2u, 1u, 4u, 0u}, "serve after the released texture was replaced");
+        expect(second, {3u, 0u, 0u, 0u}, {2u, 1u, 4u, 0u}, "serve of the other table after the new texture was checked");
+
+        memory.Remap();
+        expect(first, {0u, 3u, 7u, 0u}, {0u, 3u, 7u, 0u}, "serve after the mapping changed");
+        expect(second, {3u, 0u, 0u, 0u}, {0u, 3u, 7u, 0u}, "serve of the other table after the mapping changed");
+
+        fixture.records[6u] = {21u, 7u, 50u, true};
+        fixture.write(6u, true);
+        expect(first, {2u, 1u, 1u, 0u}, {0u, 3u, 7u, 0u}, "serve after a record named another surface");
+        expect(second, {3u, 0u, 0u, 0u}, {0u, 3u, 7u, 0u}, "serve of the other table after a record named another surface");
+
+        resolver.producer = resolver.Surface(10u);
+        expect(second, {2u, 1u, 2u, 1u}, {2u, 1u, 2u, 1u}, "serve while a surface has a pending producer");
+        expect(first, {2u, 1u, 2u, 1u}, {0u, 3u, 7u, 1u}, "serve of the other table while the surface has a pending producer");
+        Require((service.Totals().adoptedRanges != 0u) == shared, "the counted shared proofs do not follow the option");
+        recorder.Sync();
+    }
+    std::cout << "shared proofs: a table reuses what another interface proved about the same images, and never past a write, a release, a remap or a pending producer\n";
+}
+
 struct WalkStep {
     std::array<std::uint64_t, 9> counts{};
     std::vector<std::uint8_t> entries;
@@ -1246,11 +1335,16 @@ struct WalkMode {
     bool wholeSurfaces = false;
     bool lazyRefusals = false;
     bool ahead = false;
+    bool ownProofs = false;
+    bool splitUses = false;
+    bool parts = false;
 };
 
 struct Walk {
     std::vector<WalkStep> steps;
     std::uint64_t proved = 0;
+    std::uint64_t adopted = 0;
+    std::uint64_t split = 0;
 };
 
 Walk randomWalk(const Device& device, const WalkMode& mode) {
@@ -1269,6 +1363,9 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
     options.idleSubmits = 2u;
     options.wholeTableWalks = mode.wholeTables;
     options.wholeSurfaceChecks = mode.wholeSurfaces;
+    options.tableProofsOnly = mode.ownProofs;
+    options.recordsPerPart = mode.parts ? 8u : 0u;
+    options.keysPerPart = mode.parts ? 1u : 0u;
     if (mode.lazyRefusals) options.eagerRefusalRecords = 0u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1285,7 +1382,29 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
         fixture.write(record, false);
     }
     std::vector<std::uint64_t> tables;
-    for (const auto& [first, count] : Ranges) tables.push_back(service.Register(BindlessTableRegistration{fixture.Address(first), count, 32u, {BindlessUse{InterfaceId, 0u, {}}, BindlessUse{InterfaceId + 1u, 0u, {}}}}));
+    std::vector<std::vector<std::uint32_t>> tableUses;
+    for (const auto& [first, count] : Ranges) {
+        const auto index = static_cast<std::uint32_t>(tables.size());
+        tableUses.push_back(mode.splitUses && index < 2u ? std::vector{index} : std::vector{0u, 1u});
+        std::vector<BindlessUse> uses;
+        for (const auto use : tableUses.back()) uses.push_back({InterfaceId + use, 0u, {}});
+        tables.push_back(service.Register(BindlessTableRegistration{fixture.Address(first), count, 32u, ShaderRecompiler::BindlessImageAbi::TableUses(std::move(uses))}));
+    }
+    const auto requireCurrent = [&](std::uint32_t step, std::span<const std::uint64_t> served) {
+        for (std::size_t table = 0; table < tables.size(); ++table) {
+            if (std::ranges::find(served, tables[table]) == served.end()) continue;
+            const auto [first, count] = Ranges[table];
+            for (std::uint32_t record = first; record < first + count; ++record) {
+                for (const auto use : tableUses[table]) {
+                    const auto key = keyOf(fixture.records[record], use);
+                    const auto value = service.Find(key);
+                    const auto owner = service.Owner(key);
+                    if (!value.has_value() || value->fault != 0u || owner == nullptr) continue;
+                    Require(fixture.resolver->Holds(owner, fixture.records[record].image), "random step " + std::to_string(step) + " served record " + std::to_string(record) + " from an image older than its surface");
+                }
+            }
+        }
+    };
     std::vector<DeviceImageKeys::Key> awaited;
     std::vector<WalkStep> steps;
     for (std::uint32_t step = 0; step < Steps; ++step) {
@@ -1325,7 +1444,10 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
         for (const auto id : tables) {
             if (pick(2u) == 0u) served.push_back(id);
         }
-        if (!served.empty()) service.Serve(served, recorder);
+        if (!served.empty()) {
+            service.Serve(served, recorder);
+            requireCurrent(step, served);
+        }
         if (pick(4u) == 0u) {
             Advance(recorder);
             if (mode.ahead) {
@@ -1347,7 +1469,8 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
     }
     recorder.Sync();
     recorder.FlushDeferredReleases();
-    return {std::move(steps), service.Totals().provedRanges};
+    const auto totals = service.Totals();
+    return {std::move(steps), totals.provedRanges, totals.adoptedRanges, totals.splitWalks};
 }
 
 void randomWalkTests(const Device& device) {
@@ -1371,16 +1494,73 @@ void randomWalkTests(const Device& device) {
         auto wanted = randomWalk(device, {true, true, lazy});
         Require(std::ranges::all_of(wanted.steps.back().counts, [](std::uint64_t count) { return count != 0u; }), "the random walk left a transition out");
         compare(randomWalk(device, {false, true, lazy}), wanted, refusals);
-        auto ranged = randomWalk(device, {false, false, lazy, true});
+        const auto parted = randomWalk(device, {false, true, lazy, false, false, false, true});
+        Require(wanted.split == 0u && parted.split != 0u, "the random walk split no table");
+        compare(parted, wanted, " looked up in parts" + refusals);
+        auto ranged = randomWalk(device, {false, false, lazy, true, true});
         const auto checked = ranged.steps.back().counts[ServedChecked];
         const auto every = wanted.steps.back().counts[ServedChecked];
-        Require(wanted.proved == 0u && ranged.proved != 0u && checked < every, "the random walk proved no range");
+        Require(wanted.proved == 0u && ranged.proved != 0u && ranged.adopted == 0u && checked < every, "the random walk proved no range");
         for (auto* walk : {&wanted, &ranged}) {
             for (auto& step : walk->steps) step.counts[ServedChecked] = 0u;
         }
         compare(ranged, wanted, " with proved ranges" + refusals);
         std::cout << "random tables" << refusals << ": reading only rewritten records matches the walk of whole tables, " << ranged.proved << " ranges proved, " << checked << " of " << every << " surfaces checked\n";
+        const auto statesOnly = [](Walk walk) {
+            for (auto& step : walk.steps) step.counts.fill(0u);
+            return walk;
+        };
+        for (const bool split : {false, true}) {
+            const std::string tables = split ? " by tables of different interfaces" : "";
+            const auto whole = split ? randomWalk(device, {true, true, lazy, false, false, true}) : wanted;
+            const auto own = split ? randomWalk(device, {false, false, lazy, true, true, true}).steps.back().counts[ServedChecked] : checked;
+            const auto shared = randomWalk(device, {false, false, lazy, true, false, split});
+            const auto sharedChecked = shared.steps.back().counts[ServedChecked];
+            Require(shared.adopted != 0u && sharedChecked < own, "the random walk shared no proof" + tables + ": " + std::to_string(sharedChecked) + " surfaces checked, " + std::to_string(own) + " without sharing");
+            compare(statesOnly(shared), statesOnly(whole), " with proofs shared" + tables + refusals);
+            std::cout << "random tables" << refusals << ": proofs shared" << tables << " name the same images, " << shared.adopted << " adopted, " << sharedChecked << " of " << own << " surfaces checked\n";
+        }
     }
+}
+
+void failedPartTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.recordsPerPart = 64u;
+    options.keysPerPart = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto failThenServe = [&](std::uint32_t broken, const std::string& when) {
+        fixture.resolver->brokenImage = fixture.records[broken].image;
+        bool failed = false;
+        try {
+            service.Serve(served, recorder);
+        } catch (const std::logic_error&) {
+            failed = true;
+        }
+        Require(failed, "an error on a helper thread did not reach the caller while " + when);
+        fixture.resolver->brokenImage.reset();
+        service.Serve(served, recorder);
+        for (std::uint32_t record = 0; record < Fixture::Records; ++record) {
+            const auto value = service.Find(fixture.Key(record));
+            Require(value.has_value() && value->fault == 0u, "record " + std::to_string(record) + " has no image after an error while " + when);
+        }
+    };
+    failThenServe(2000u, "reading a new table");
+    const auto walks = service.Totals().splitWalks;
+    for (std::uint32_t record = 1000u; record < 1200u; ++record) {
+        fixture.records[record].salt = Fixture::Records + record;
+        fixture.write(record, true);
+    }
+    failThenServe(1100u, "naming rewritten records");
+    Require(walks != 0u && service.Totals().splitWalks > walks, "the tables were not looked up in parts");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "split walks: an error on a helper thread reaches the caller and the table is served afterwards\n";
 }
 
 void serviceTests(const Device& device) {
@@ -4880,8 +5060,10 @@ int main(int argc, char** argv) {
             tableNameTests(software);
             unstoredRefusalTests(software);
             servedRangeTests(software);
+            sharedProofTests(software);
             presentCollectionTests(software);
             randomWalkTests(software);
+            failedPartTests(software);
             return 0;
         }
         if (mode == "--full-key-table") {
