@@ -1,0 +1,15 @@
+if(BUILD_TESTING)
+    set_tests_properties(agc_driver_queued_copies PROPERTIES TIMEOUT 60)
+    foreach(agcVariant IN ITEMS "drained|APS5_NO_QUEUED_COPIES=1" "gpu|APS5_NO_CPU_COPY=1")
+        string(REPLACE "|" ";" agcVariantParts "${agcVariant}")
+        list(GET agcVariantParts 0 agcVariantName)
+        list(GET agcVariantParts 1 agcVariantEnvironment)
+        add_test(NAME agc_driver_queued_copies_${agcVariantName} COMMAND agc_driver_queued_copies_tests)
+        set_tests_properties(agc_driver_queued_copies_${agcVariantName} PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;${agcVariantEnvironment}"
+                TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(agc_driver_queued_copies_${agcVariantName} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()

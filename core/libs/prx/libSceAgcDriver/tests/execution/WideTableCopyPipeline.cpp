@@ -117,9 +117,10 @@ void Round(std::uint32_t stale, std::uint32_t fresh) {
     Submit(FillPacket(fresh, Source, Bytes));
     WaitUntil([] { return DrawPipeline::QueuedItems() >= 2; }, "the source fill queued behind the held pipeline");
     const auto taken = Taken();
+    const auto queued = AgcDriver::DriverDetail::copyPathCounts[AgcDriver::DriverDetail::CopyQueued].load();
     const auto drains = DrawPipeline::DrainRequestsByOpcode(DispatchOpcode);
     Submit(CopyDispatch());
-    WaitUntil([&] { return Taken() != taken || DrawPipeline::DrainRequestsByOpcode(DispatchOpcode) != drains; }, "the copy to drain the held pipeline or run");
+    WaitUntil([&] { return Taken() != taken || AgcDriver::DriverDetail::copyPathCounts[AgcDriver::DriverDetail::CopyQueued].load() != queued || DrawPipeline::DrainRequestsByOpcode(DispatchOpcode) != drains; }, "the copy to be queued, to drain the held pipeline or to run");
     released->store(true, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Destination), Bytes);

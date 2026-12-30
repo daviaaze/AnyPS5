@@ -83,7 +83,7 @@ public:
 
     void Enqueue(Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
     void Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
-    void EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes);
+    void EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes, std::vector<Range> reads = {});
     static void NoteDrawKey(std::uint64_t key, std::uint64_t shape);
     void Drain(DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
     void DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);

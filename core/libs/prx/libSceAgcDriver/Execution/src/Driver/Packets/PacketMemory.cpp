@@ -425,6 +425,32 @@ std::vector<std::byte> Driver::knownCopySource(const Pm4::MemoryCopy& copy) {
     return {};
 }
 
+void Driver::commitMemoryCopy(const Pm4::MemoryCopy& copy, std::uint32_t queue) {
+    Graphics::NoteCopyDestination(copy.destination, copy.bytes);
+    constexpr std::size_t gpuStoreLimit = 65536;
+    if (copy.bytes > gpuStoreLimit) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (const auto localDevice = device.Load()) {
+            recordDeferredLabels(localDevice.get(), queue);
+            const auto outcome = localDevice->CopyBuffer(copy.destination, copy.source, copy.bytes, 0, std::numeric_limits<std::size_t>::max(), 0, 0, queue, [](std::span<const std::byte>, std::uint64_t) {});
+            if (outcome.path == 1 || outcome.path == 3) return;
+            if (outcome.path == 2 && !Graphics::RegisteredReadableCovers(copy.destination, copy.bytes)) {
+                auto* recorder = Graphics::Recorder::Active();
+                if (recorder != nullptr && localDevice->StoresPendingOver(copy.destination, copy.bytes)) recorder->SyncThrough(copy.destination, copy.bytes);
+                if (!localDevice->StoresPendingOver(copy.destination, copy.bytes)) ++copiesToHostMemory;
+            }
+        }
+    }
+    if (copyOnGpuBehindPendingSource(copy, queue)) {
+        ++pipelinedCopiesBehindPendingSources;
+        return;
+    }
+    std::vector<std::byte> bytes(copy.bytes);
+    GuestMemory::Read(copy.source, bytes, 1);
+    commitStore(queue, copy.destination, bytes);
+}
+
 bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
     if (opcode != 0x50 || queue != 0 || packet.size() < 7 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     const auto source = ((packet[1] >> 29u) & 3u) | ((packet[6] >> 24u) & 4u) | ((packet[6] >> 25u) & 8u);
@@ -486,29 +512,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
     DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, copy = *copy] {
         DrawPipeline::Queue0().ReleaseRunningReads();
         GuestMemory::SetCurrentPacket(0x50, queue);
-        Graphics::NoteCopyDestination(copy.destination, copy.bytes);
-        constexpr std::size_t gpuStoreLimit = 65536;
-        if (copy.bytes > gpuStoreLimit) {
-            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
-            std::lock_guard gpuLock(GuestMemory::GpuMutex());
-            if (const auto localDevice = device.Load()) {
-                recordDeferredLabels(localDevice.get(), queue);
-                const auto outcome = localDevice->CopyBuffer(copy.destination, copy.source, copy.bytes, 0, std::numeric_limits<std::size_t>::max(), 0, 0, queue, [](std::span<const std::byte>, std::uint64_t) {});
-                if (outcome.path == 1 || outcome.path == 3) return;
-                if (outcome.path == 2 && !Graphics::RegisteredReadableCovers(copy.destination, copy.bytes)) {
-                    auto* recorder = Graphics::Recorder::Active();
-                    if (recorder != nullptr && localDevice->StoresPendingOver(copy.destination, copy.bytes)) recorder->SyncThrough(copy.destination, copy.bytes);
-                    if (!localDevice->StoresPendingOver(copy.destination, copy.bytes)) ++copiesToHostMemory;
-                }
-            }
-        }
-        if (copyOnGpuBehindPendingSource(copy, queue)) {
-            ++pipelinedCopiesBehindPendingSources;
-            return;
-        }
-        std::vector<std::byte> bytes(copy.bytes);
-        GuestMemory::Read(copy.source, bytes, 1);
-        commitStore(queue, copy.destination, bytes);
+        commitMemoryCopy(copy, queue);
     }, {{copy->destination, copy->destination + copy->bytes}}, 0, {}, {{copy->source, copy->source + copy->bytes}});
     return true;
 }

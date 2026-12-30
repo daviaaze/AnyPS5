@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -146,6 +148,60 @@ std::optional<StreamCopy> IndexedCopyRange(const std::vector<std::uint32_t>& use
     return copy;
 }
 
+namespace {
+
+std::uint64_t UserDataBase(const std::vector<std::uint32_t>& userData, std::size_t word) {
+    return userData[word] | (static_cast<std::uint64_t>(userData[word + 1] & 0xffffu) << 32u);
+}
+
+bool Overlap(std::uint64_t first, std::size_t firstBytes, std::uint64_t second, std::size_t secondBytes) {
+    return first < second + secondBytes && second < first + firstBytes;
+}
+
+std::size_t CopyCpuMax() {
+    static const std::size_t limit = [] {
+        if (std::getenv("APS5_NO_CPU_COPY") != nullptr) return std::size_t{0};
+        const char* text = std::getenv("APS5_COPY_HLE_CPU_MAX");
+        return text ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{262144};
+    }();
+    return limit;
+}
+
+std::size_t CopyGpuMax() {
+    static const std::size_t limit = [] {
+        const char* text = std::getenv("APS5_COPY_HLE_GPU_MAX");
+        return text ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::numeric_limits<std::size_t>::max();
+    }();
+    return limit;
+}
+
+}
+
+std::optional<StreamCopy> PeriodCopyRange(const std::vector<std::uint32_t>& userData, std::uint32_t groups, std::uint32_t count, std::uint32_t period) {
+    const StreamCopy copy{UserDataBase(userData, 0), UserDataBase(userData, 4), static_cast<std::size_t>(count) * 4u};
+    if (count == 0 || period < count || groups != (count + 63u) / 64u || count > userData[2] || count > userData[6]) return std::nullopt;
+    if (copy.bytes > (16u << 20u) || copy.source % 4 != 0 || copy.destination % 4 != 0) return std::nullopt;
+    return copy;
+}
+
+std::optional<StreamCopy> CopyDispatchRange(const CopyDispatch& dispatch, const std::vector<std::uint32_t>& userData, std::span<const std::byte> record) {
+    std::array<std::uint32_t, 8> words{};
+    std::copy(record.begin(), record.end(), std::as_writable_bytes(std::span(words)).begin());
+    std::optional<StreamCopy> range;
+    switch (dispatch.kernel) {
+        case CopyKernel::Period: range = PeriodCopyRange(userData, dispatch.groups[0], words[0], words[1]); break;
+        case CopyKernel::Indexed: range = IndexedCopyRange(userData, dispatch.groups[0], words[0], words[1], words[2]); break;
+        case CopyKernel::Table: range = TableCopyRange(words, dispatch.groups[0]); break;
+        case CopyKernel::WideTable: range = WideTableCopyRange(words, dispatch.groups[0]); break;
+        case CopyKernel::GcnDword: range = GcnDwordCopyRange(userData, dispatch.groups[0]); break;
+        case CopyKernel::Stream: range = StreamCopyRange(userData, dispatch.groups[0]); break;
+        case CopyKernel::None: break;
+    }
+    if (!range || (dispatch.partialThreads != 0 && words[0] > dispatch.partialThreads)) return std::nullopt;
+    if (dispatch.recordBytes != 0 && Overlap(dispatch.record, dispatch.recordBytes, range->destination, range->bytes)) return std::nullopt;
+    return range;
+}
+
 void Driver::countCopy(int path, std::size_t bytes, std::chrono::steady_clock::time_point started, std::chrono::steady_clock::time_point locked, const VulkanDevice::CopyOutcome* outcome) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (path < 0 || path >= CopyPaths) return;
@@ -182,12 +238,14 @@ void Driver::countCopy(int path, std::size_t bytes, std::chrono::steady_clock::t
     lastReport = now;
     std::uint64_t matched = 0;
     for (const auto count : counts) matched += count;
+    matched -= counts[CopyQueued];
     const auto verify = VulkanDevice::CopyVerifyCounts();
     const auto aliasing = VulkanDevice::CopyAliasCounts();
 
     const auto known = ShaderMemory::KnownValues();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.load(std::memory_order_relaxed)); };
     AgcDriver::ProfilePrint_nid_no_patch("[copy] %llu copy kernels matched: cpu %llu (%.1f MiB; source settled by signal %llu), gpu %llu (%.0f MiB; %llu waited %.0f ms), aliased %llu (%.0f MiB; %llu destination images created; transfers instead: no source image %llu, shape %llu, refused %llu); refused cpu: size %llu, image %llu, shadow %llu, source pending %llu, source unsettled %llu, destination pending %llu, destination unsettled %llu, label %llu, reader %llu; kernel run instead: count record pending %llu, shape %llu, not imported %llu, overlapping %llu, inaccessible %llu, over gpu max %llu; waited for the source %llu / %.0f ms; verify: %llu verified, source changed %llu, destination changed %llu, reader missed %llu; known values: %llu entries, %llu reads served, %llu verified, %llu mismatches; took %.0f ms (%.0f ms waiting for the mutex)\n", static_cast<unsigned long long>(matched), static_cast<unsigned long long>(counts[CopyCpu]), cpuBytes / 1048576.0, static_cast<unsigned long long>(settledBySignal), static_cast<unsigned long long>(counts[CopyGpu]), gpuBytes / 1048576.0, static_cast<unsigned long long>(syncs), syncedMs, static_cast<unsigned long long>(counts[CopyAliased]), aliasedBytes / 1048576.0, static_cast<unsigned long long>(aliasing.created), static_cast<unsigned long long>(aliasing.noSource), static_cast<unsigned long long>(aliasing.shape), static_cast<unsigned long long>(aliasing.refused), static_cast<unsigned long long>(refused[Outcome::Size]), static_cast<unsigned long long>(refused[Outcome::Image]), static_cast<unsigned long long>(refused[Outcome::Shadow]), static_cast<unsigned long long>(refused[Outcome::SourcePending]), static_cast<unsigned long long>(refused[Outcome::SourceUnsettled]), static_cast<unsigned long long>(refused[Outcome::DestinationPending]), static_cast<unsigned long long>(refused[Outcome::DestinationUnsettled]), static_cast<unsigned long long>(refused[Outcome::Label]), static_cast<unsigned long long>(refused[Outcome::Reader]), static_cast<unsigned long long>(counts[CopyRecordPending]), static_cast<unsigned long long>(counts[CopyShape]), static_cast<unsigned long long>(counts[CopyNotImported]), static_cast<unsigned long long>(counts[CopyOverlapping]), static_cast<unsigned long long>(counts[CopyInaccessible]), static_cast<unsigned long long>(counts[CopyOverGpuMax]), static_cast<unsigned long long>(sourceWaits), sourceWaitMs, static_cast<unsigned long long>(verify.verified), static_cast<unsigned long long>(verify.sourceChanged), static_cast<unsigned long long>(verify.destinationChanged), static_cast<unsigned long long>(verify.readerMissed), load(knownValueEntries), load(knownValueReads), static_cast<unsigned long long>(known.verified) + load(knownValueVerified), static_cast<unsigned long long>(known.mismatches) + load(knownValueMismatches), totalMs, lockWaitMs);
+    AgcDriver::ProfilePrint_nid_no_patch("[copy] %llu copies queued in order behind the draws of queue 0\n", static_cast<unsigned long long>(counts[CopyQueued]));
 }
 
 void Driver::noteCopyWriter(std::uint64_t program, std::uint64_t begin, std::uint64_t end, std::uint32_t queue, std::span<const std::byte> value, std::uint64_t generation) {
@@ -211,37 +269,82 @@ bool Driver::knownValueVerify() {
     return verify;
 }
 
-bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress) {
-    const bool hashed = matchesCopyKernel(code, userData, compute);
-    const bool indexed = !hashed && MatchesIndexedCopyKernel(code, userData, compute);
-    const bool table = !hashed && !indexed && MatchesTableCopyKernel(code, userData, compute);
-    const bool wide = !hashed && !indexed && !table && MatchesWideTableCopyKernel(code, userData, compute);
-    const bool gcn = !hashed && !indexed && !table && !wide && MatchesGcnDwordCopyKernel(code, userData, compute);
-    const bool stream = !hashed && !indexed && !table && !wide && !gcn;
-    if (stream && !MatchesStreamCopyKernel(code, userData, compute)) return false;
-    const auto started = std::chrono::steady_clock::now();
-    static const std::size_t cpuMax = [] {
-        if (std::getenv("APS5_NO_CPU_COPY") != nullptr) return std::size_t{0};
-        const char* text = std::getenv("APS5_COPY_HLE_CPU_MAX");
-        return text ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{262144};
-    }();
-    static const std::size_t gpuMax = [] {
-        const char* text = std::getenv("APS5_COPY_HLE_GPU_MAX");
-        return text ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::numeric_limits<std::size_t>::max();
-    }();
-    const auto base = [&](std::size_t word) { return userData[word] | (static_cast<std::uint64_t>(userData[word + 1] & 0xffffu) << 32u); };
-    auto source = table || wide || gcn ? std::uint64_t{0} : base(0);
-    auto destination = table || wide || gcn ? std::uint64_t{0} : base(4);
-    const auto record = stream || table || wide || gcn ? std::uint64_t{0} : base(8);
-    std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
+CopyKernel Driver::copyKernel(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
+    if (matchesCopyKernel(code, userData, compute)) return CopyKernel::Period;
+    if (MatchesIndexedCopyKernel(code, userData, compute)) return CopyKernel::Indexed;
+    if (MatchesTableCopyKernel(code, userData, compute)) return CopyKernel::Table;
+    if (MatchesWideTableCopyKernel(code, userData, compute)) return CopyKernel::WideTable;
+    if (MatchesGcnDwordCopyKernel(code, userData, compute)) return CopyKernel::GcnDword;
+    if (MatchesStreamCopyKernel(code, userData, compute)) return CopyKernel::Stream;
+    return CopyKernel::None;
+}
+
+std::optional<CopyDispatch> Driver::decodeCopyDispatch(const QueueState& queue, std::span<const std::uint32_t> packet, CopyKernel kernel, const std::vector<std::uint32_t>& userData) {
+    CopyDispatch dispatch;
+    dispatch.kernel = kernel;
+    dispatch.groups = {packet[1], packet[2], packet[3]};
     if ((packet[4] & 0x20u) != 0) {
         for (std::uint32_t axis = 0; axis < 3; ++axis) {
             const auto threads = std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u);
-            groups[axis] = ThreadDimensionGroups(groups[axis], threads);
+            dispatch.groups[axis] = ThreadDimensionGroups(dispatch.groups[axis], threads);
         }
+        if (packet[1] % 64u != 0) dispatch.partialThreads = packet[1];
     }
-    const bool partial = (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0;
-    if (groups[1] != 1 || groups[2] != 1 || (partial && !hashed && !indexed)) {
+    if (kernel == CopyKernel::Table || kernel == CopyKernel::WideTable) {
+        dispatch.record = UserDataBase(userData, 0);
+        dispatch.recordBytes = 32;
+    } else if (kernel == CopyKernel::Period || kernel == CopyKernel::Indexed) {
+        dispatch.record = UserDataBase(userData, 8);
+        dispatch.recordBytes = kernel == CopyKernel::Indexed ? 12 : 8;
+    }
+    const bool countsThreads = kernel == CopyKernel::Period || kernel == CopyKernel::Indexed;
+    if (dispatch.groups[1] != 1 || dispatch.groups[2] != 1 || (dispatch.partialThreads != 0 && !countsThreads)) return std::nullopt;
+    return dispatch;
+}
+
+bool Driver::enqueueCopy(const QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, CopyKernel kernel, const std::vector<std::uint32_t>& userData, std::uint64_t programAddress) {
+    static const bool enabled = std::getenv("APS5_NO_QUEUED_COPIES") == nullptr;
+    if (!enabled || !DrawPipeline::Active() || !DrawPipeline::Queue0().Busy() || !deferredLabels().labels.empty() || Graphics::LeaseWritesMayBePending()) return false;
+    const auto dispatch = decodeCopyDispatch(queue, packet, kernel, userData);
+    if (!dispatch) return false;
+    std::vector<std::byte> record;
+    if (dispatch->recordBytes != 0) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(dispatch->record), dispatch->recordBytes)) return false;
+        record = knownCopySource({dispatch->record, 0, dispatch->recordBytes});
+        if (record.empty()) return false;
+    }
+    const auto range = CopyDispatchRange(*dispatch, userData, record);
+    if (!range || range->bytes > CopyGpuMax() || Overlap(range->source, range->bytes, range->destination, range->bytes)) return false;
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(range->source), range->bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(range->destination), range->bytes, true)) return false;
+    const auto now = std::chrono::steady_clock::now();
+    countCopy(CopyQueued, range->bytes, now, now);
+    const std::pair<std::uint64_t, std::uint64_t> source{range->source, range->source + range->bytes};
+    const std::pair<std::uint64_t, std::uint64_t> destination{range->destination, range->destination + range->bytes};
+    auto commit = [this, queueId, copy = *range, programAddress] { commitQueuedCopy(copy, queueId, programAddress); };
+    if (auto known = knownCopySource({range->source, range->destination, range->bytes}); !known.empty()) DrawPipeline::Queue0().EnqueueStore(std::move(commit), range->destination, std::move(known), {source});
+    else DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, std::move(commit), {destination}, 0, {}, {source});
+    return true;
+}
+
+void Driver::commitQueuedCopy(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress) {
+    DrawPipeline::Queue0().ReleaseRunningReads();
+    GuestMemory::SetCurrentPacket(0x15, queueId);
+    const auto started = std::chrono::steady_clock::now();
+    if (const auto localDevice = device.Load()) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        const auto locked = std::chrono::steady_clock::now();
+        recordLabelsForPacket(localDevice.get(), queueId);
+        localDevice->ReapRecorded();
+        if (copyRange(copy, queueId, programAddress, localDevice, started, locked)) return;
+    }
+    commitMemoryCopy({copy.source, copy.destination, copy.bytes}, queueId);
+}
+
+bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, CopyKernel kernel, const std::vector<std::uint32_t>& userData, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto dispatch = decodeCopyDispatch(queue, packet, kernel, userData);
+    if (!dispatch) {
         countCopy(CopyShape, 0, started, started);
         return false;
     }
@@ -253,104 +356,53 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
 
     if (queueId == 0) localDevice->ReapRecorded();
 
-    const auto labelPending = [&](std::uint64_t address, std::size_t bytes) {
-        for (auto dword = address & ~std::uint64_t{3}; dword < address + bytes; dword += 4) {
-            if (localDevice->PendingLabel(dword, 4, 0).has_value()) return true;
-        }
-        return false;
-    };
-    std::size_t bytes = 0;
-    if (table || wide) {
-        Graphics::FinishLeaseWrites();
-        const auto tableAddress = base(0);
-        const bool tableAccessible = GuestMemory::Accessible(reinterpret_cast<const void*>(tableAddress), 32);
+    std::array<std::byte, 32> storage{};
+    const auto record = std::span(storage).first(dispatch->recordBytes);
+    const bool table = kernel == CopyKernel::Table || kernel == CopyKernel::WideTable;
+    if (!record.empty()) {
+        if (kernel != CopyKernel::Period) Graphics::FinishLeaseWrites();
+        const auto labelPending = [&] {
+            for (auto dword = dispatch->record & ~std::uint64_t{3}; dword < dispatch->record + record.size(); dword += 4) {
+                if (localDevice->PendingLabel(dword, 4, 0).has_value()) return true;
+            }
+            return false;
+        };
+        const bool accessible = GuestMemory::Accessible(reinterpret_cast<const void*>(dispatch->record), record.size());
         bool published = false;
-        if (!tableAccessible || Graphics::Recorder::SnapshotWriteOverlaps(tableAddress, 32) || Graphics::StorageTexture::FlushPending(tableAddress, 32, nullptr, "table copy descriptors", Graphics::PublishScope::Whole, &published) || published || labelPending(tableAddress, 32)) {
-            if (traceCopy()) traceCopyPending(tableAccessible ? "copy descriptors" : "inaccessible copy descriptors", tableAddress, 32, 0, 0, 0, localDevice);
+        if (!accessible || Graphics::Recorder::SnapshotWriteOverlaps(dispatch->record, record.size()) || Graphics::StorageTexture::FlushPending(dispatch->record, record.size(), nullptr, "buffer copy record", Graphics::PublishScope::Whole, &published) || published || labelPending()) {
+            if (traceCopy()) traceCopyPending(accessible ? "copy record" : "inaccessible copy record", dispatch->record, record.size(), table ? 0 : UserDataBase(userData, 0), table ? 0 : UserDataBase(userData, 4), 0, localDevice);
             countCopy(CopyRecordPending, 0, started, locked);
             return false;
         }
-        std::array<std::uint32_t, 8> descriptors{};
-        std::memcpy(descriptors.data(), reinterpret_cast<const void*>(tableAddress), sizeof(descriptors));
-        const auto range = wide ? WideTableCopyRange(descriptors, groups[0]) : TableCopyRange(descriptors, groups[0]);
-        if (!range || (tableAddress < range->destination + range->bytes && range->destination < tableAddress + 32)) {
-            countCopy(CopyShape, range ? range->bytes : 0, started, locked);
-            return false;
-        }
-        source = range->source;
-        destination = range->destination;
-        bytes = range->bytes;
+        std::memcpy(record.data(), reinterpret_cast<const void*>(dispatch->record), record.size());
+    }
+    const auto range = CopyDispatchRange(*dispatch, userData, record);
+    if (!range) {
+        countCopy(CopyShape, 0, started, locked);
+        return false;
+    }
+    if (table) {
         static std::atomic<std::uint64_t> tableCopies{0};
-        if ((tableCopies.fetch_add(1, std::memory_order_relaxed) & 0xfffu) == 0) std::fprintf(stderr, wide ? "[copyhle] wide table copy 0x%llx -> 0x%llx (0x%zx bytes), %llu so far\n" : "[copyhle] table copy 0x%llx -> 0x%llx (0x%zx bytes), %llu so far\n", static_cast<unsigned long long>(source), static_cast<unsigned long long>(destination), bytes, static_cast<unsigned long long>(tableCopies.load(std::memory_order_relaxed)));
-    } else if (gcn) {
-        const auto range = GcnDwordCopyRange(userData, groups[0]);
-        if (!range) {
-            countCopy(CopyShape, 0, started, locked);
-            return false;
-        }
-        source = range->source;
-        destination = range->destination;
-        bytes = range->bytes;
-    } else if (stream) {
-        const auto range = StreamCopyRange(userData, groups[0]);
-        if (!range) {
-            countCopy(CopyShape, 0, started, locked);
-            return false;
-        }
-        bytes = range->bytes;
-    } else if (indexed) {
-        Graphics::FinishLeaseWrites();
-        const bool recordAccessible = GuestMemory::Accessible(reinterpret_cast<const void*>(record), 12);
-
-        bool published = false;
-        if (!recordAccessible || Graphics::Recorder::SnapshotWriteOverlaps(record, 12) || Graphics::StorageTexture::FlushPending(record, 12, nullptr, "indexed copy record", Graphics::PublishScope::Whole, &published) || published || labelPending(record, 12)) {
-            if (traceCopy()) traceCopyPending(recordAccessible ? "copy record" : "inaccessible copy record", record, 12, source, destination, 0, localDevice);
-            countCopy(CopyRecordPending, 0, started, locked);
-            return false;
-        }
-        std::uint32_t count = 0, sourceOffset = 0, destinationOffset = 0;
-        std::memcpy(&count, reinterpret_cast<const void*>(record), 4);
-        std::memcpy(&sourceOffset, reinterpret_cast<const void*>(record + 4), 4);
-        std::memcpy(&destinationOffset, reinterpret_cast<const void*>(record + 8), 4);
-        const auto range = IndexedCopyRange(userData, groups[0], count, sourceOffset, destinationOffset);
-        if (!range || (partial && count > packet[1]) || (record < range->destination + range->bytes && range->destination < record + 12)) {
-            countCopy(CopyShape, range ? range->bytes : 0, started, locked);
-            return false;
-        }
-        source = range->source;
-        destination = range->destination;
-        bytes = range->bytes;
-    } else {
-        const bool recordAccessible = GuestMemory::Accessible(reinterpret_cast<const void*>(record), 8);
-
-        bool published = false;
-        if (!recordAccessible || Graphics::Recorder::SnapshotWriteOverlaps(record, 8) || Graphics::StorageTexture::FlushPending(record, 8, nullptr, "buffer copy count", Graphics::PublishScope::Whole, &published) || published || labelPending(record, 8)) {
-            if (traceCopy()) traceCopyPending(recordAccessible ? "count record" : "inaccessible count record", record, 8, source, destination, 0, localDevice);
-            countCopy(CopyRecordPending, 0, started, locked);
-            return false;
-        }
-        std::uint32_t count = 0, period = 0;
-        std::memcpy(&count, reinterpret_cast<const void*>(record), 4);
-        std::memcpy(&period, reinterpret_cast<const void*>(record + 4), 4);
-        bytes = static_cast<std::size_t>(count) * 4u;
-
-        if (count == 0 || period < count || (partial && count > packet[1]) || groups[0] != (count + 63u) / 64u || count > userData[2] || count > userData[6] || bytes > (16u << 20u) || source % 4 != 0 || destination % 4 != 0 || (record < destination + bytes && destination < record + 8)) {
-            countCopy(CopyShape, bytes, started, locked);
-            return false;
-        }
+        if ((tableCopies.fetch_add(1, std::memory_order_relaxed) & 0xfffu) == 0) std::fprintf(stderr, "[copyhle] %stable copy 0x%llx -> 0x%llx (0x%zx bytes), %llu so far\n", kernel == CopyKernel::WideTable ? "wide " : "", static_cast<unsigned long long>(range->source), static_cast<unsigned long long>(range->destination), range->bytes, static_cast<unsigned long long>(tableCopies.load(std::memory_order_relaxed)));
     }
-    if (source < destination + bytes && destination < source + bytes) {
-        countCopy(CopyOverlapping, bytes, started, locked);
+    if (Overlap(range->source, range->bytes, range->destination, range->bytes)) {
+        countCopy(CopyOverlapping, range->bytes, started, locked);
         return false;
     }
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(source), bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(destination), bytes, true)) {
-        countCopy(CopyInaccessible, bytes, started, locked);
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(range->source), range->bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(range->destination), range->bytes, true)) {
+        countCopy(CopyInaccessible, range->bytes, started, locked);
         return false;
     }
+    return copyRange(*range, queueId, programAddress, localDevice, started, locked);
+}
 
-    const auto outcome = localDevice->CopyBuffer(destination, source, bytes, cpuMax, gpuMax, copyKnownValues() ? KnownValueMaxBytes : 0, programAddress, queueId, [&](std::span<const std::byte> value, std::uint64_t generation) { noteCopyWriter(programAddress, destination, destination + bytes, queueId, value, generation); });
+bool Driver::copyRange(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress, const std::shared_ptr<VulkanDevice>& localDevice, std::chrono::steady_clock::time_point started, std::chrono::steady_clock::time_point locked) {
+    const auto source = copy.source;
+    const auto destination = copy.destination;
+    const auto bytes = copy.bytes;
+    const auto outcome = localDevice->CopyBuffer(destination, source, bytes, CopyCpuMax(), CopyGpuMax(), copyKnownValues() ? KnownValueMaxBytes : 0, programAddress, queueId, [&](std::span<const std::byte> value, std::uint64_t generation) { noteCopyWriter(programAddress, destination, destination + bytes, queueId, value, generation); });
     countCopy(outcome.path, bytes, started, locked, &outcome);
-    if (traceCopy() && bytes <= cpuMax && outcome.path != CopyCpu) traceCopyRefused(outcome, source, destination, bytes, localDevice);
+    if (traceCopy() && bytes <= CopyCpuMax() && outcome.path != CopyCpu) traceCopyRefused(outcome, source, destination, bytes, localDevice);
     if (outcome.path == CopyNotImported || outcome.path == CopyOverGpuMax) return false;
     static const bool traceDccKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
     if (traceDccKeys) {

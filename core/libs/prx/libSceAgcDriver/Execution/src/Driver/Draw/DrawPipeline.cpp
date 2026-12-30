@@ -595,9 +595,9 @@ void DrawPipeline::NoteDrawKey(std::uint64_t key, std::uint64_t shape) {
     history.previousShape = shape;
 }
 
-void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes) {
+void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes, std::vector<Range> reads) {
     const auto end = address + bytes.size();
-    enqueue({std::move(commit), {{address, end}}, address, std::move(bytes), {}, false, true, CommitKind::Store});
+    enqueue({std::move(commit), {{address, end}}, address, std::move(bytes), std::move(reads), false, true, CommitKind::Store});
 }
 
 void DrawPipeline::enqueue(Item item) {
