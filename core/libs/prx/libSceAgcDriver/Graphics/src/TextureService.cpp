@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "BindlessImageAbi.hpp"
@@ -11,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <ranges>
@@ -39,6 +42,32 @@ auto ProjectRecordKeys(std::span<const std::uint32_t> words, const Heap::TableUs
         const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
         return Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler);
     });
+}
+
+std::size_t PartsOf(std::size_t count, std::size_t perPart) {
+    return perPart == 0u || count <= perPart ? 1u : (count + perPart - 1u) / perPart;
+}
+
+template <typename Visit>
+void VisitParts(std::size_t count, std::size_t parts, const Visit& visit) {
+    if (parts == 1u) {
+        visit(std::size_t{0}, std::size_t{0}, count);
+        return;
+    }
+    std::vector<std::exception_ptr> errors(parts);
+    const std::function<void(std::size_t)> task = [&](std::size_t part) {
+        try {
+            visit(part, count * part / parts, count * (part + 1u) / parts);
+        } catch (...) {
+            errors[part] = std::current_exception();
+        }
+    };
+    if (!ParallelRun(parts, task)) {
+        for (std::size_t part = 0; part < parts; ++part) task(part);
+    }
+    for (const auto& error : errors) {
+        if (error != nullptr) std::rethrow_exception(error);
+    }
 }
 
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
@@ -196,6 +225,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     options.wholeTableWalks = std::getenv("APS5_NO_BINDLESS_DIFF") != nullptr;
     options.wholeSurfaceChecks = std::getenv("APS5_NO_SERVED_RANGES") != nullptr;
     options.tableProofsOnly = std::getenv("APS5_NO_SURFACE_PROOFS") != nullptr;
+    if (std::getenv("APS5_NO_PARALLEL_TABLE_WALKS") != nullptr) options.recordsPerPart = options.keysPerPart = 0u;
     if (std::getenv("APS5_NO_LAZY_REFUSALS") == nullptr) options.eagerRefusalRecords = EagerRefusalRecords;
     return options;
 }
@@ -316,6 +346,43 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
     }
 }
 
+std::vector<BindlessPrepared> TextureService::prepareKeys(std::span<const DeviceImageKeys::Key> keys) {
+    std::vector<BindlessPrepared> prepared(keys.size());
+    VisitParts(keys.size(), PartsOf(keys.size(), options.keysPerPart), [&](std::size_t, std::size_t first, std::size_t last) {
+        for (auto index = first; index < last; ++index) prepared[index] = prepare(keys[index]);
+    });
+    return prepared;
+}
+
+std::vector<DeviceImageKeys::Key> TextureService::unknownKeys(const Tracked& shape, bool lazyRefusals) {
+    constexpr std::size_t RecordsPerHold = 16384u;
+    const std::size_t records = shape.registration.records;
+    std::set<DeviceImageKeys::Key> seen;
+    std::vector<DeviceImageKeys::Key> wanted;
+    for (std::size_t begin = 0; begin < records; begin += RecordsPerHold) {
+        const auto count = std::min(RecordsPerHold, records - begin);
+        std::vector<std::vector<DeviceImageKeys::Key>> parts(PartsOf(count, options.recordsPerPart));
+        {
+            std::lock_guard lock(mutex);
+            VisitParts(count, parts.size(), [&](std::size_t part, std::size_t first, std::size_t last) {
+                std::vector<DeviceImageKeys::Key> mine;
+                for (auto record = begin + first; record < begin + last; ++record) {
+                    for (const auto& key : ProjectRecordKeys(shape.words, shape.registration.uses, static_cast<std::uint32_t>(record))) {
+                        if ((!lazyRefusals || !refusedMode(key)) && !entries.contains(key)) mine.push_back(key);
+                    }
+                }
+                parts[part] = std::move(mine);
+            });
+        }
+        for (const auto& part : parts) {
+            for (const auto& key : part) {
+                if (seen.insert(key).second) wanted.push_back(key);
+            }
+        }
+    }
+    return wanted;
+}
+
 TextureService::TableReadJob TextureService::beginRead(Tracked& tracked) {
     TableReadJob job{tracked.id, tracked.readTicket + 1u, tracked.span, tracked.firstPage, tracked.registration, tracked.onDemand};
     tracked.readTicket = job.ticket;
@@ -350,23 +417,8 @@ bool TextureService::readTable(TableReadJob& job) {
         }
     }
     shape.words = std::move(words);
-    std::vector<DeviceImageKeys::Key> wanted;
-    if (!job.onDemand) {
-        std::set<DeviceImageKeys::Key> seen;
-        for (std::uint32_t record = 0; record < registration.records; ++record) {
-            for (const auto& key : recordKeys(shape, record)) {
-                if (seen.insert(key).second) wanted.push_back(key);
-            }
-        }
-    }
     const bool lazyRefusals = registration.records > options.eagerRefusalRecords;
-    {
-        std::lock_guard lock(mutex);
-        std::erase_if(wanted, [&](const DeviceImageKeys::Key& key) { return (lazyRefusals && refusedMode(key)) || entries.contains(key); });
-    }
-    std::vector<BindlessPrepared> prepared;
-    prepared.reserve(wanted.size());
-    for (const auto& key : wanted) prepared.push_back(prepare(key));
+    auto prepared = prepareKeys(job.onDemand ? std::vector<DeviceImageKeys::Key>{} : unknownKeys(shape, lazyRefusals));
     std::lock_guard lock(mutex);
     const auto found = tables.find(job.id);
     if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
@@ -1255,35 +1307,46 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
     }
     const std::uint64_t width = tracked.registration.uses.size();
     const bool lazyRefusals = tracked.registration.records > options.eagerRefusalRecords;
-    std::vector<NamedEntry> fresh;
-    std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> absent;
-    const auto name = [&](std::uint64_t position, KeyedEntry& found) {
-        if (found.second.Live()) fresh.push_back({position, &found});
+    struct NamedPart {
+        std::vector<NamedEntry> fresh;
+        std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> absent;
     };
-    const auto visit = [&](std::uint32_t record) {
+    const auto name = [](std::vector<NamedEntry>& names, std::uint64_t position, KeyedEntry& found) {
+        if (found.second.Live()) names.push_back({position, &found});
+    };
+    const auto visit = [&](NamedPart& part, std::uint32_t record) {
         auto next = record * width;
         for (const auto& key : ProjectRecordKeys(tracked.words, tracked.registration.uses, record)) {
             const auto position = next++;
             if (lazyRefusals && refusedMode(key)) continue;
-            if (const auto found = entries.find(key); found != entries.end()) name(position, *found);
-            else if (!missPendingKeys.contains(key)) absent.emplace_back(position, key);
+            if (const auto found = entries.find(key); found != entries.end()) name(part.fresh, position, *found);
+            else if (!missPendingKeys.contains(key)) part.absent.emplace_back(position, key);
         }
     };
-    if (partial) {
+    if (partial && std::ranges::adjacent_find(rewritten, std::ranges::greater_equal{}) != rewritten.end()) {
         std::sort(rewritten.begin(), rewritten.end());
         rewritten.erase(std::unique(rewritten.begin(), rewritten.end()), rewritten.end());
-        for (const auto record : rewritten) visit(record);
-        totals.boundRecords += rewritten.size();
-    } else {
-        for (std::uint32_t record = 0; record < tracked.registration.records; ++record) visit(record);
-        ++totals.boundTables;
     }
+    const std::size_t count = partial ? rewritten.size() : tracked.registration.records;
+    std::vector<NamedPart> parts(PartsOf(count, options.recordsPerPart));
+    VisitParts(count, parts.size(), [&](std::size_t part, std::size_t first, std::size_t last) {
+        NamedPart mine;
+        for (auto index = first; index < last; ++index) visit(mine, partial ? rewritten[index] : static_cast<std::uint32_t>(index));
+        parts[part] = std::move(mine);
+    });
+    auto& [fresh, absent] = parts.front();
+    for (const auto& part : std::span(parts).subspan(1u)) {
+        fresh.insert(fresh.end(), part.fresh.begin(), part.fresh.end());
+        absent.insert(absent.end(), part.absent.begin(), part.absent.end());
+    }
+    totals.splitWalks += parts.size() > 1u ? 1u : 0u;
+    if (partial) totals.boundRecords += count;
+    else ++totals.boundTables;
     if (!absent.empty()) {
         std::set<DeviceImageKeys::Key> wanted;
         for (const auto& [position, key] : absent) wanted.insert(key);
-        std::vector<BindlessPrepared> prepared;
         lock.unlock();
-        for (const auto& key : wanted) prepared.push_back(prepare(key));
+        auto prepared = prepareKeys(std::vector<DeviceImageKeys::Key>(wanted.begin(), wanted.end()));
         lock.lock();
         if (lazyRefusals) dropModeRefusals(prepared);
         commitPrepared(prepared, recorder, lock, false, &tracked);
@@ -1292,7 +1355,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
             return;
         }
         for (const auto& [position, key] : absent) {
-            if (const auto found = entries.find(key); found != entries.end()) name(position, *found);
+            if (const auto found = entries.find(key); found != entries.end()) name(fresh, position, *found);
         }
         std::ranges::sort(fresh, {}, &NamedEntry::position);
     }
@@ -2303,7 +2366,7 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
     std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped), kept recent %llu (APS5_BINDLESS_KEEP_RECENT %s, %llu presents)",
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.keptRecent, reported.keptRecent), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent) ? "set" : "unset", static_cast<unsigned long long>(options.keepPresents));
     char names[320];
-    std::snprintf(names, sizeof(names), ", names: %llu whole tables, %llu changed records, %llu surface lists (%llu surfaces), %llu mode refusals not stored, served ranges: %llu proved, %llu checked", delta(now.boundTables, reported.boundTables), delta(now.boundRecords, reported.boundRecords), delta(now.surfaceRebuilds, reported.surfaceRebuilds), delta(now.surfacesListed, reported.surfacesListed), delta(now.unstoredRefusals, reported.unstoredRefusals), delta(now.provedRanges, reported.provedRanges), delta(now.checkedRanges, reported.checkedRanges));
+    std::snprintf(names, sizeof(names), ", names: %llu whole tables, %llu changed records, %llu surface lists (%llu surfaces), %llu mode refusals not stored, %llu split walks, served ranges: %llu proved, %llu checked", delta(now.boundTables, reported.boundTables), delta(now.boundRecords, reported.boundRecords), delta(now.surfaceRebuilds, reported.surfaceRebuilds), delta(now.surfacesListed, reported.surfacesListed), delta(now.unstoredRefusals, reported.unstoredRefusals), delta(now.splitWalks, reported.splitWalks), delta(now.provedRanges, reported.provedRanges), delta(now.checkedRanges, reported.checkedRanges));
     const auto stage = [&](ServeStage index) { return Milliseconds(now.stageNanoseconds[static_cast<std::size_t>(index)] - reported.stageNanoseconds[static_cast<std::size_t>(index)]); };
     char stages[480];
     std::snprintf(stages, sizeof(stages), " (%llu adopted; opened: %llu uncollected, %llu unproved, %llu pending, %llu written), served %llu tables in %llu memories, serve ms: lock %.2f, decode %.2f, names %.2f, list %.2f, collect %.2f, prove %.2f, check %.2f, replace %.2f, finish %.2f, publish %.2f", delta(now.adoptedRanges, reported.adoptedRanges), delta(now.openedUncollected, reported.openedUncollected), delta(now.openedUnproved, reported.openedUnproved), delta(now.openedPending, reported.openedPending), delta(now.openedWritten, reported.openedWritten), delta(now.servedTables, reported.servedTables), delta(now.servedMemories, reported.servedMemories), stage(ServeStage::Lock), stage(ServeStage::Decode), stage(ServeStage::Names), stage(ServeStage::List), stage(ServeStage::Collect), stage(ServeStage::Prove), stage(ServeStage::Check), stage(ServeStage::Replace), stage(ServeStage::Finish), stage(ServeStage::Publish));

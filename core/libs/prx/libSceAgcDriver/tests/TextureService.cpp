@@ -678,13 +678,15 @@ public:
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         const auto count = ++prepares;
-        if (std::exchange(settleOnPrepare, false)) {
+        if (settleOnPrepare) {
+            settleOnPrepare = false;
             producer.reset();
             producers.clear();
             ++producerSerial;
         }
         const auto image = key[0] & 0xffffu;
         Require(image < DistinctImages, "the test T# names no test image");
+        if (brokenImage == image) throw std::logic_error("injected texture preparation failure");
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
         if (key[2] == PermanentMode) throw AgcDriver::Graphics::BindlessKeyRefusal("AGC graphics: the test resolver refuses this T# for any mapping");
         if (key[2] == MismatchedMode) {
@@ -800,6 +802,7 @@ public:
     std::map<const void*, std::uint64_t> contents;
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
+    std::optional<std::uint32_t> brokenImage;
     bool settleOnScan = false;
 
 private:
@@ -1334,12 +1337,14 @@ struct WalkMode {
     bool ahead = false;
     bool ownProofs = false;
     bool splitUses = false;
+    bool parts = false;
 };
 
 struct Walk {
     std::vector<WalkStep> steps;
     std::uint64_t proved = 0;
     std::uint64_t adopted = 0;
+    std::uint64_t split = 0;
 };
 
 Walk randomWalk(const Device& device, const WalkMode& mode) {
@@ -1359,6 +1364,8 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
     options.wholeTableWalks = mode.wholeTables;
     options.wholeSurfaceChecks = mode.wholeSurfaces;
     options.tableProofsOnly = mode.ownProofs;
+    options.recordsPerPart = mode.parts ? 8u : 0u;
+    options.keysPerPart = mode.parts ? 1u : 0u;
     if (mode.lazyRefusals) options.eagerRefusalRecords = 0u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1463,7 +1470,7 @@ Walk randomWalk(const Device& device, const WalkMode& mode) {
     recorder.Sync();
     recorder.FlushDeferredReleases();
     const auto totals = service.Totals();
-    return {std::move(steps), totals.provedRanges, totals.adoptedRanges};
+    return {std::move(steps), totals.provedRanges, totals.adoptedRanges, totals.splitWalks};
 }
 
 void randomWalkTests(const Device& device) {
@@ -1487,6 +1494,9 @@ void randomWalkTests(const Device& device) {
         auto wanted = randomWalk(device, {true, true, lazy});
         Require(std::ranges::all_of(wanted.steps.back().counts, [](std::uint64_t count) { return count != 0u; }), "the random walk left a transition out");
         compare(randomWalk(device, {false, true, lazy}), wanted, refusals);
+        const auto parted = randomWalk(device, {false, true, lazy, false, false, false, true});
+        Require(wanted.split == 0u && parted.split != 0u, "the random walk split no table");
+        compare(parted, wanted, " looked up in parts" + refusals);
         auto ranged = randomWalk(device, {false, false, lazy, true, true});
         const auto checked = ranged.steps.back().counts[ServedChecked];
         const auto every = wanted.steps.back().counts[ServedChecked];
@@ -1511,6 +1521,46 @@ void randomWalkTests(const Device& device) {
             std::cout << "random tables" << refusals << ": proofs shared" << tables << " name the same images, " << shared.adopted << " adopted, " << sharedChecked << " of " << own << " surfaces checked\n";
         }
     }
+}
+
+void failedPartTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.recordsPerPart = 64u;
+    options.keysPerPart = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto failThenServe = [&](std::uint32_t broken, const std::string& when) {
+        fixture.resolver->brokenImage = fixture.records[broken].image;
+        bool failed = false;
+        try {
+            service.Serve(served, recorder);
+        } catch (const std::logic_error&) {
+            failed = true;
+        }
+        Require(failed, "an error on a helper thread did not reach the caller while " + when);
+        fixture.resolver->brokenImage.reset();
+        service.Serve(served, recorder);
+        for (std::uint32_t record = 0; record < Fixture::Records; ++record) {
+            const auto value = service.Find(fixture.Key(record));
+            Require(value.has_value() && value->fault == 0u, "record " + std::to_string(record) + " has no image after an error while " + when);
+        }
+    };
+    failThenServe(2000u, "reading a new table");
+    const auto walks = service.Totals().splitWalks;
+    for (std::uint32_t record = 1000u; record < 1200u; ++record) {
+        fixture.records[record].salt = Fixture::Records + record;
+        fixture.write(record, true);
+    }
+    failThenServe(1100u, "naming rewritten records");
+    Require(walks != 0u && service.Totals().splitWalks > walks, "the tables were not looked up in parts");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "split walks: an error on a helper thread reaches the caller and the table is served afterwards\n";
 }
 
 void serviceTests(const Device& device) {
@@ -5013,6 +5063,7 @@ int main(int argc, char** argv) {
             sharedProofTests(software);
             presentCollectionTests(software);
             randomWalkTests(software);
+            failedPartTests(software);
             return 0;
         }
         if (mode == "--full-key-table") {

@@ -143,6 +143,8 @@ public:
         bool wholeTableWalks = false;
         bool wholeSurfaceChecks = false;
         bool tableProofsOnly = false;
+        std::uint32_t recordsPerPart = 2048u;
+        std::uint32_t keysPerPart = 16u;
         std::uint32_t eagerRefusalRecords = std::numeric_limits<std::uint32_t>::max();
     };
 
@@ -168,6 +170,7 @@ public:
         std::uint64_t recordsChanged = 0;
         std::uint64_t boundTables = 0;
         std::uint64_t boundRecords = 0;
+        std::uint64_t splitWalks = 0;
         std::uint64_t unstoredRefusals = 0;
         std::uint64_t surfacesListed = 0;
         std::uint64_t revalidated = 0;
@@ -362,6 +365,8 @@ private:
     bool failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
+    std::vector<BindlessPrepared> prepareKeys(std::span<const DeviceImageKeys::Key> keys);
+    std::vector<DeviceImageKeys::Key> unknownKeys(const Tracked& shape, bool lazyRefusals);
     void prepareServedTable(Tracked& table, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
     void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed = false, const Tracked* primed = nullptr);
