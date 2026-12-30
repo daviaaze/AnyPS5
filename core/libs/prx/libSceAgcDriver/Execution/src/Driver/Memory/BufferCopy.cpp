@@ -245,7 +245,7 @@ void Driver::countCopy(int path, std::size_t bytes, std::chrono::steady_clock::t
     const auto known = ShaderMemory::KnownValues();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.load(std::memory_order_relaxed)); };
     AgcDriver::ProfilePrint_nid_no_patch("[copy] %llu copy kernels matched: cpu %llu (%.1f MiB; source settled by signal %llu), gpu %llu (%.0f MiB; %llu waited %.0f ms), aliased %llu (%.0f MiB; %llu destination images created; transfers instead: no source image %llu, shape %llu, refused %llu); refused cpu: size %llu, image %llu, shadow %llu, source pending %llu, source unsettled %llu, destination pending %llu, destination unsettled %llu, label %llu, reader %llu; kernel run instead: count record pending %llu, shape %llu, not imported %llu, overlapping %llu, inaccessible %llu, over gpu max %llu; waited for the source %llu / %.0f ms; verify: %llu verified, source changed %llu, destination changed %llu, reader missed %llu; known values: %llu entries, %llu reads served, %llu verified, %llu mismatches; took %.0f ms (%.0f ms waiting for the mutex)\n", static_cast<unsigned long long>(matched), static_cast<unsigned long long>(counts[CopyCpu]), cpuBytes / 1048576.0, static_cast<unsigned long long>(settledBySignal), static_cast<unsigned long long>(counts[CopyGpu]), gpuBytes / 1048576.0, static_cast<unsigned long long>(syncs), syncedMs, static_cast<unsigned long long>(counts[CopyAliased]), aliasedBytes / 1048576.0, static_cast<unsigned long long>(aliasing.created), static_cast<unsigned long long>(aliasing.noSource), static_cast<unsigned long long>(aliasing.shape), static_cast<unsigned long long>(aliasing.refused), static_cast<unsigned long long>(refused[Outcome::Size]), static_cast<unsigned long long>(refused[Outcome::Image]), static_cast<unsigned long long>(refused[Outcome::Shadow]), static_cast<unsigned long long>(refused[Outcome::SourcePending]), static_cast<unsigned long long>(refused[Outcome::SourceUnsettled]), static_cast<unsigned long long>(refused[Outcome::DestinationPending]), static_cast<unsigned long long>(refused[Outcome::DestinationUnsettled]), static_cast<unsigned long long>(refused[Outcome::Label]), static_cast<unsigned long long>(refused[Outcome::Reader]), static_cast<unsigned long long>(counts[CopyRecordPending]), static_cast<unsigned long long>(counts[CopyShape]), static_cast<unsigned long long>(counts[CopyNotImported]), static_cast<unsigned long long>(counts[CopyOverlapping]), static_cast<unsigned long long>(counts[CopyInaccessible]), static_cast<unsigned long long>(counts[CopyOverGpuMax]), static_cast<unsigned long long>(sourceWaits), sourceWaitMs, static_cast<unsigned long long>(verify.verified), static_cast<unsigned long long>(verify.sourceChanged), static_cast<unsigned long long>(verify.destinationChanged), static_cast<unsigned long long>(verify.readerMissed), load(knownValueEntries), load(knownValueReads), static_cast<unsigned long long>(known.verified) + load(knownValueVerified), static_cast<unsigned long long>(known.mismatches) + load(knownValueMismatches), totalMs, lockWaitMs);
-    AgcDriver::ProfilePrint_nid_no_patch("[copy] %llu copies queued in order behind the draws of queue 0\n", static_cast<unsigned long long>(counts[CopyQueued]));
+    AgcDriver::ProfilePrint_nid_no_patch("[copy] %llu copies queued in order behind the draws of queue 0, %llu of them stored the bytes they announced because their source changed first\n", static_cast<unsigned long long>(counts[CopyQueued]), static_cast<unsigned long long>(counts[CopyAnnounced]));
 }
 
 void Driver::noteCopyWriter(std::uint64_t program, std::uint64_t begin, std::uint64_t end, std::uint32_t queue, std::span<const std::byte> value, std::uint64_t generation) {
@@ -320,13 +320,22 @@ bool Driver::enqueueCopy(const QueueState& queue, std::uint32_t queueId, std::sp
     countCopy(CopyQueued, range->bytes, now, now);
     const std::pair<std::uint64_t, std::uint64_t> source{range->source, range->source + range->bytes};
     const std::pair<std::uint64_t, std::uint64_t> destination{range->destination, range->destination + range->bytes};
-    auto commit = [this, queueId, copy = *range, programAddress] { commitQueuedCopy(copy, queueId, programAddress); };
-    if (auto known = knownCopySource({range->source, range->destination, range->bytes}); !known.empty()) DrawPipeline::Queue0().EnqueueStore(std::move(commit), range->destination, std::move(known), {source});
+    auto known = knownCopySource({range->source, range->destination, range->bytes});
+    auto commit = [this, queueId, copy = *range, programAddress, announced = known] { commitQueuedCopy(copy, queueId, programAddress, announced); };
+    if (!known.empty()) DrawPipeline::Queue0().EnqueueStore(std::move(commit), range->destination, std::move(known), {source});
     else DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, std::move(commit), {destination}, 0, {}, {source});
     return true;
 }
 
-void Driver::commitQueuedCopy(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress) {
+bool Driver::copySourceHolds(std::uint64_t source, std::span<const std::byte> announced) {
+    if (announced.empty()) return true;
+    std::vector<std::byte> current(announced.size());
+    if (!Graphics::Recorder::SnapshotWriteOverlaps(source, announced.size())) GuestMemory::Read(source, current, 1);
+    else if (!Graphics::Recorder::LookupStoredBytes(source, current)) return false;
+    return std::ranges::equal(current, announced);
+}
+
+void Driver::commitQueuedCopy(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress, std::span<const std::byte> announced) {
     DrawPipeline::Queue0().ReleaseRunningReads();
     GuestMemory::SetCurrentPacket(0x15, queueId);
     const auto started = std::chrono::steady_clock::now();
@@ -336,9 +345,15 @@ void Driver::commitQueuedCopy(const StreamCopy& copy, std::uint32_t queueId, std
         const auto locked = std::chrono::steady_clock::now();
         recordLabelsForPacket(localDevice.get(), queueId);
         localDevice->ReapRecorded();
-        if (copyRange(copy, queueId, programAddress, localDevice, started, locked)) return;
+        if (!copySourceHolds(copy.source, announced)) countCopy(CopyAnnounced, copy.bytes, started, locked);
+        else if (copyRange(copy, queueId, programAddress, localDevice, started, locked)) return;
     }
-    commitMemoryCopy({copy.source, copy.destination, copy.bytes}, queueId);
+    if (announced.empty()) {
+        commitMemoryCopy({copy.source, copy.destination, copy.bytes}, queueId);
+        return;
+    }
+    Graphics::NoteCopyDestination(copy.destination, copy.bytes);
+    commitStore(queueId, copy.destination, announced);
 }
 
 bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, CopyKernel kernel, const std::vector<std::uint32_t>& userData, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress) {

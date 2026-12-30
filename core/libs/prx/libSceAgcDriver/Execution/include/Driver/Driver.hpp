@@ -375,7 +375,8 @@ private:
     bool copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, CopyKernel kernel, const std::vector<std::uint32_t>& userData, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress);
     bool copyRange(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress, const std::shared_ptr<VulkanDevice>& localDevice, std::chrono::steady_clock::time_point started, std::chrono::steady_clock::time_point locked);
     bool enqueueCopy(const QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, CopyKernel kernel, const std::vector<std::uint32_t>& userData, std::uint64_t programAddress);
-    void commitQueuedCopy(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress);
+    static bool copySourceHolds(std::uint64_t source, std::span<const std::byte> announced);
+    void commitQueuedCopy(const StreamCopy& copy, std::uint32_t queueId, std::uint64_t programAddress, std::span<const std::byte> announced);
     void traceCopyRefused(const VulkanDevice::CopyOutcome& outcome, std::uint64_t source, std::uint64_t destination, std::size_t bytes, const std::shared_ptr<VulkanDevice>& localDevice);
     static bool traceCopy();
     void traceCopyPending(const char* what, std::uint64_t address, std::size_t bytes, std::uint64_t source, std::uint64_t destination, std::size_t copyBytes, const std::shared_ptr<VulkanDevice>& localDevice);

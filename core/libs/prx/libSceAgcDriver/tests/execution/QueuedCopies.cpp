@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -129,7 +130,7 @@ std::uint64_t Queued() {
 
 std::uint64_t Taken() {
     using namespace AgcDriver::DriverDetail;
-    return copyPathCounts[CopyCpu].load() + copyPathCounts[CopyGpu].load() + copyPathCounts[CopyAliased].load() + copyPathCounts[CopyNotImported].load();
+    return copyPathCounts[CopyCpu].load() + copyPathCounts[CopyGpu].load() + copyPathCounts[CopyAliased].load() + copyPathCounts[CopyNotImported].load() + copyPathCounts[CopyAnnounced].load();
 }
 
 bool Enabled() {
@@ -282,6 +283,14 @@ void QueueTests() {
     Settle();
     ExpectCopied("a copy with nothing queued", 11, Count);
     check(Queued() == queued, "a copy with nothing queued ahead of it was queued");
+
+    Reset(12, Count);
+    SubmitBehind("a source changed out of order before the copy runs", {}, PeriodCopy(Source.data(), Destination.data(), 16), 1, [] {
+        std::array<std::byte, 4> answer{};
+        check(DrawPipeline::Queue0().StoredBytes(AddressOf(Destination.data()), answer.size(), answer) == DrawPipeline::QueuedWrite::Stored && std::bit_cast<std::uint32_t>(answer) == Pattern(12, 0), "a read behind the copy is not answered with the source of the time it was queued");
+        std::ranges::fill(Source, 0x99999999u);
+    });
+    ExpectCopied("a source changed out of order before the copy runs", 12, Count);
 }
 
 void LabelTest() {
