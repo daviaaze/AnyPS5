@@ -14,6 +14,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,7 +45,9 @@ struct alignas(256) PixelTable {
 
 PixelTable Table{};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
-alignas(65536) std::array<std::uint32_t, ImageSize * ImageSize> ImageMemory{};
+constexpr std::size_t ImageAlignment = 65536;
+std::array<std::byte, ImageSize * RowBytes + ImageAlignment> ImageStorage{};
+const std::span<std::uint32_t> ImageMemory(reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(ImageStorage.data()) + ImageAlignment - 1u) & ~std::uintptr_t{ImageAlignment - 1u}), ImageSize * ImageSize);
 alignas(256) std::array<std::uint32_t, 4> ListMemory{};
 alignas(256) std::array<std::uint64_t, 4> ClockMemory{};
 
@@ -125,7 +128,7 @@ void Submit(std::vector<std::uint32_t>& commands, const std::string& what) {
 }
 
 void CheckResults(const std::uint32_t* list, const std::string& what) {
-    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ImageMemory.data()), sizeof(ImageMemory));
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ImageMemory.data()), ImageMemory.size_bytes());
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
     Require(ImageMemory[0] == 0xffffffffu, what + ": the pixel shader's image store is missing");
     Require(ImageMemory[1] == 0x10203040u, what + ": the pixel shader's image store changed another texel");
@@ -156,7 +159,7 @@ void Run(const std::uint32_t* list, bool written, bool finisher) {
 }
 
 struct GuestImage {
-    GuestImage() { GuestAllocations::Mutation().Add(ImageMemory.data(), sizeof(ImageMemory), true, true, true); }
+    GuestImage() { GuestAllocations::Mutation().Add(ImageMemory.data(), ImageMemory.size_bytes(), true, true, true); }
     ~GuestImage() { GuestAllocations::Mutation().Remove(ImageMemory.data()); }
     GuestImage(const GuestImage&) = delete;
     GuestImage& operator=(const GuestImage&) = delete;
@@ -181,7 +184,7 @@ int main() {
         const auto image = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ImageMemory.data()));
         Table.image = {static_cast<std::uint32_t>(image >> 8u), static_cast<std::uint32_t>((image >> 40u) & 0xffu) | (56u << 20u) | (((ImageSize - 1u) & 3u) << 30u),
                        ((ImageSize - 1u) >> 2u) | ((ImageSize - 1u) << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
-        ImageMemory.fill(0x10203040u);
+        std::ranges::fill(ImageMemory, 0x10203040u);
         ListMemory = {0x8eu, 0xfu, 0x8fu, 0xfu};
         auto* const inside = ImageMemory.data() + ListRow * RowBytes / sizeof(std::uint32_t);
         std::copy(ListMemory.begin(), ListMemory.end(), inside);
