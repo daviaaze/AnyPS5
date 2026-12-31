@@ -3160,6 +3160,43 @@ void budgetTests(const Device& device) {
     std::cout << "budget eviction: " << counts.evicted << " idle entries evicted to " << counts.pinnedBytes / TextureService::PageBytes << " pinned surfaces\n";
 }
 
+void longFrameBudgetTests(const Device& device) {
+    Fixture fixture(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = 8u * TextureService::PageBytes;
+    options.idleSubmits = 2u;
+    options.idlePresents = 2u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const std::array<std::uint64_t, 1> early{service.Register(fixture.Registration(0u, 28u))};
+    const std::array<std::uint64_t, 1> late{service.Register(fixture.Registration(28u, 12u))};
+    const auto frame = [&](bool both) {
+        if (both) service.Serve(early, recorder);
+        for (unsigned submit = 0; submit < 4u; ++submit) Advance(recorder);
+        service.Serve(late, recorder);
+        Advance(recorder);
+        Present(service, recorder);
+    };
+    for (unsigned i = 0; i < 3u; ++i) frame(true);
+    const auto settled = service.Totals();
+    Require(settled.pinnedBytes == 40u * TextureService::PageBytes, "a table served in every frame did not keep its images over the budget: " + std::to_string(settled.pinnedBytes / TextureService::PageBytes) + " surfaces pinned");
+    for (unsigned i = 0; i < 6u; ++i) frame(true);
+    const auto steady = service.Totals();
+    Require(steady.evicted == settled.evicted && steady.created == settled.created, "a frame with more submits than the idle window evicted images its next frame created again: " + std::to_string(steady.evicted - settled.evicted) + " evicted, " + std::to_string(steady.created - settled.created) + " created in six frames");
+    Require(steady.budgetScans - settled.budgetScans <= 1u, "a budget scan that found nothing idle was repeated at every present: " + std::to_string(steady.budgetScans - settled.budgetScans) + " scans in six frames");
+    for (unsigned i = 0; i < 12u; ++i) frame(false);
+    const auto idle = service.Totals();
+    Require(idle.evicted - steady.evicted == 28u && idle.pinnedBytes == 12u * TextureService::PageBytes, "the images of a table no longer served were not evicted over the budget: " + std::to_string(idle.evicted - steady.evicted) + " evicted, " + std::to_string(idle.pinnedBytes / TextureService::PageBytes) + " surfaces pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "budget eviction after long frames did not keep the images still served");
+    recorder.Sync();
+    service.Publish(recorder);
+    recorder.Sync();
+    std::cout << "long frame budget: nothing evicted or created again in six frames over the budget, 28 entries evicted once their table was no longer served\n";
+}
+
 void liveBudgetTests(const Device& device) {
     Fixture fixture(device);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -5124,6 +5161,7 @@ int main(int argc, char** argv) {
         allocationCutoffTests(*device);
         failedRetirementTests(*device);
         fixedBudgetAllocationTests(*device);
+        longFrameBudgetTests(*device);
         keepRecentTests(*device);
         lazyLiveBudgetTests(*device);
         sharedBudgetTests(*device);

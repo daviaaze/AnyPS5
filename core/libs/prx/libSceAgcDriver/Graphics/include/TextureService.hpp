@@ -138,6 +138,7 @@ public:
         std::function<std::uint64_t()> budgetSource;
         std::function<DeviceRoom()> deviceRoomSource;
         std::uint64_t idleSubmits = 64u;
+        std::uint64_t idlePresents = 4u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
         bool wholeTableWalks = false;
@@ -191,6 +192,7 @@ public:
         std::uint64_t retired = 0;
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
+        std::uint64_t budgetScans = 0;
         std::uint64_t fullEvictions = 0;
         std::uint64_t servingEvictions = 0;
         std::uint64_t onDemandTables = 0;
@@ -400,6 +402,7 @@ private:
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, std::uint64_t floorBytes = 0);
+    void evictOverBudget(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t budget);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
     void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
@@ -473,6 +476,11 @@ private:
     std::uint64_t lastRecords = 0;
     std::uint64_t lastSeenClears = 0;
     std::uint64_t frame = 0;
+    std::deque<std::uint64_t> presentSerials;
+    std::uint64_t budgetScanFrame = 0;
+    std::uint64_t budgetScanBytes = 0;
+    std::uint64_t budgetScanBudget = 0;
+    std::uint32_t budgetScansShort = 0;
     std::uint64_t seenSerial = 0;
     std::uint64_t serveSerial = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(ServeStage::Count)> serveStages{};

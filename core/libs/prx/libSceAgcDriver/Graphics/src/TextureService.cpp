@@ -1802,6 +1802,24 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
+void TextureService::evictOverBudget(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t budget) {
+    if (budget == 0u || pinnedBytes <= budget) {
+        budgetScansShort = 0;
+        return;
+    }
+    if (presentSerials.size() > options.idlePresents) idleBefore = std::min(idleBefore, presentSerials.front());
+    if (idleBefore == 0u) return;
+    const auto slack = budget / 16u;
+    const auto wait = budgetScansShort < 2u ? std::uint64_t{0} : std::uint64_t{1} << std::min(3u * (budgetScansShort - 2u), 9u);
+    if (frame < budgetScanFrame + wait && budget + slack >= budgetScanBudget && pinnedBytes <= budgetScanBytes + slack) return;
+    ++totals.budgetScans;
+    evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u, RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent));
+    budgetScansShort = pinnedBytes > budget ? budgetScansShort + 1u : 0u;
+    budgetScanFrame = frame;
+    budgetScanBytes = pinnedBytes;
+    budgetScanBudget = budget;
+}
+
 bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots, std::uint64_t floorBytes) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<DeviceImageKeys::Key> protectedImages;
@@ -2235,10 +2253,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto open = recorder.OpenSerial();
     seenSerial = std::max(seenSerial, open);
     const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
-    const auto budget = currentBudget();
-    if (budget != 0 && pinnedBytes > budget) {
-        if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u, RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent));
-    }
+    evictOverBudget(recorder, idleBefore, currentBudget());
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
         for (const auto& [id, tracked] : tables) {
@@ -2263,6 +2278,8 @@ void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNa
     {
         std::lock_guard lock(mutex);
         ++frame;
+        presentSerials.push_back(recorder.OpenSerial());
+        if (presentSerials.size() > options.idlePresents + 1u) presentSerials.pop_front();
         if (waitedNanoseconds != 0) {
             ++totals.presentWaits;
             totals.presentWaitNanoseconds += waitedNanoseconds;
